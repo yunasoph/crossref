@@ -1,0 +1,29 @@
+# Local specs, UI prototypes & AI workflow docs (never push)
+spec.md
+AGENTS.md
+PROGRESS.md
+NOTES.md
+design/
+*prototype*.html
+
+# Secrets & OS junk
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Next.js & Node
+node_modules/
+.next/
+out/
+.vercel/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
