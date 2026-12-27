@@ -1,4 +1,4 @@
-"""End-to-end Phase 2 workspace ingestion orchestrator."""
+"""End-to-end Phase 2 & 3 workspace ingestion orchestrator (concurrent Audio + Vision)."""
 
 from __future__ import annotations
 
@@ -34,6 +34,13 @@ from backend.pipeline.tracer import (
     compute_trace_summary,
     current_worker_id,
 )
+from backend.pipeline.vision import (
+    SIGLIP_EMBEDDING_DIM,
+    ExtractedKeyframe,
+    VLMFrameAnalysis,
+    compose_frame_embedding_text,
+    extract_and_upload_keyframes,
+)
 from backend.storage.r2 import R2Presigner
 
 
@@ -52,6 +59,11 @@ TranscribeChunksFn = Callable[
 EmbedTextsFn = Callable[
     [Sequence[str], JobTracer, Settings],
     Awaitable[list[list[float]]],
+]
+
+AnalyzeFramesFn = Callable[
+    [Sequence[ExtractedKeyframe], JobTracer, Settings],
+    Awaitable[list[VLMFrameAnalysis]],
 ]
 
 
@@ -134,10 +146,12 @@ async def default_local_embed(
     settings: Settings,
 ) -> list[list[float]]:
     """Batch-embed texts via fastembed ONNX on CPU while recording a trace span."""
+    if not texts:
+        return []
     loop = asyncio.get_running_loop()
     async with tracer.span(
         "EMBEDDING",
-        f"Embed {len(texts)} segments (BGE-base ONNX)",
+        f"Embed {len(texts)} items (BGE-base ONNX)",
         hardware_tier="CPU",
     ):
         vectors, _cold_ms = await loop.run_in_executor(
@@ -145,6 +159,32 @@ async def default_local_embed(
             lambda: embed_texts_onnx(texts, model_name=settings.bge_model_name),
         )
     return vectors
+
+
+async def default_local_analyze_frames(
+    keyframes: Sequence[ExtractedKeyframe],
+    tracer: JobTracer,
+    _settings: Settings,
+) -> list[VLMFrameAnalysis]:
+    """Local dev fallback returning basic metadata when L4 GPU workers are unavailable."""
+    if not keyframes:
+        return []
+    async with tracer.span(
+        "FANOUT_EXTRACT",
+        f"Analyze {len(keyframes)} keyframes (local metadata fallback)",
+        hardware_tier="CPU",
+    ):
+        return [
+            VLMFrameAnalysis(
+                frame_type="slide",
+                caption=f"Keyframe captured at {kf.timestamp_sec:.1f}s.",
+                ocr_text="",
+                detected_symbols=[],
+                detected_files=[],
+                visual_embedding=None,
+            )
+            for kf in keyframes
+        ]
 
 
 def _build_segment_rows(
@@ -167,6 +207,32 @@ def _build_segment_rows(
     return rows
 
 
+def _build_visual_frame_rows(
+    keyframes: Sequence[ExtractedKeyframe],
+    analyses: Sequence[VLMFrameAnalysis],
+    text_embeddings: Sequence[Sequence[float]],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for kf, analysis, text_emb in zip(keyframes, analyses, text_embeddings, strict=True):
+        vis_literal: str | None = None
+        if analysis.frame_type != "speaker" and analysis.visual_embedding is not None:
+            vis_literal = format_pgvector(analysis.visual_embedding, SIGLIP_EMBEDDING_DIM)
+        rows.append(
+            {
+                "timestamp_sec": kf.timestamp_sec,
+                "frame_url": kf.frame_url,
+                "frame_type": analysis.frame_type,
+                "caption": analysis.caption,
+                "ocr_text": analysis.ocr_text,
+                "detected_symbols": list(analysis.detected_symbols),
+                "detected_files": list(analysis.detected_files),
+                "text_embedding_literal": format_pgvector(text_emb),
+                "visual_embedding_literal": vis_literal,
+            }
+        )
+    return rows
+
+
 async def run_workspace_ingestion(
     *,
     repository: Any,
@@ -176,12 +242,14 @@ async def run_workspace_ingestion(
     job_id: UUID,
     transcribe_chunks_fn: TranscribeChunksFn | None = None,
     embed_texts_fn: EmbedTextsFn | None = None,
+    analyze_frames_fn: AnalyzeFramesFn | None = None,
 ) -> dict[str, Any]:
-    """Execute Phase 2 ingestion pipeline with live progress updates and trace spans."""
+    """Execute Phase 2 & 3 ingestion with concurrent Branch A (audio) and Branch B (vision)."""
     started_at = datetime.now(UTC)
     tracer = JobTracer(repository, job_id, workspace_id, job_started_at=started_at)
     transcriber = transcribe_chunks_fn or default_local_transcribe
     embedder = embed_texts_fn or default_local_embed
+    frame_analyzer = analyze_frames_fn or default_local_analyze_frames
 
     work_dir = Path(tempfile.mkdtemp(prefix=f"crossref_{job_id.hex[:8]}_"))
     staging_prefix = f"staging/{workspace_id}/{job_id}/"
@@ -201,7 +269,7 @@ async def run_workspace_ingestion(
             started_at=started_at,
             workspace_status="PROCESSING",
         )
-        async with tracer.span("ACQUIRING", "Acquire media & slice chunks", hardware_tier="CPU"):
+        async with tracer.span("ACQUIRING", "Acquire media & prepare streams", hardware_tier="CPU"):
             acquired = await asyncio.to_thread(
                 acquire_media,
                 video_source_type=str(workspace["video_source_type"]),
@@ -211,113 +279,145 @@ async def run_workspace_ingestion(
                 storage=storage,
             )
 
-            dispatch_items: list[ChunkDispatchItem] = []
-            if acquired.audio_path is not None:
-                specs = plan_audio_chunks(
-                    acquired.duration_sec,
-                    chunk_sec=settings.audio_chunk_sec,
-                    overlap_sec=settings.audio_overlap_sec,
-                )
-                chunk_dir = work_dir / "chunks"
-                chunk_paths = await asyncio.to_thread(
-                    slice_audio_chunks,
-                    acquired.audio_path,
-                    specs,
-                    chunk_dir,
-                )
-                for spec, path in zip(specs, chunk_paths, strict=True):
-                    r2_key: str | None = None
-                    if settings.r2_configured:
-                        r2_key = f"{staging_prefix}chunk_{spec.chunk_index:03d}.mp3"
-                        await asyncio.to_thread(storage.upload_file, path, r2_key, "audio/mpeg")
-                        r2_staged = True
-                    dispatch_items.append(
-                        ChunkDispatchItem(spec=spec, local_path=path, r2_key=r2_key)
-                    )
-
-        # 2. FANOUT_EXTRACT
-        if acquired.tier == "youtube_captions":
-            await repository.update_job_stage(
-                job_id,
-                status="FANOUT_EXTRACT",
-                progress_pct=45,
-                detail="Using YouTube caption fallback",
-                peak_worker_count=1,
-            )
-            async with tracer.span(
-                "FANOUT_EXTRACT",
-                "Normalize caption fallback words",
-                hardware_tier="CPU",
-            ):
-                all_words = acquired.fallback_words
-                segments = build_sentence_snapped_segments(all_words)
-        else:
-            await repository.update_job_stage(
-                job_id,
-                status="FANOUT_EXTRACT",
-                progress_pct=25,
-                detail=f"Transcribing {len(dispatch_items)} parallel audio chunks",
-                peak_worker_count=max(1, len(dispatch_items)),
-            )
-            chunk_results = await transcriber(dispatch_items, tracer, settings)
-            all_words = deduplicate_chunk_overlaps(
-                chunk_results,
-                overlap_sec=settings.audio_overlap_sec,
-            )
-            segments = build_sentence_snapped_segments(all_words)
-
-        if not segments:
-            raise MediaAcquisitionError("Transcription produced zero text segments.")
-
         await repository.update_job_stage(
             job_id,
             status="FANOUT_EXTRACT",
-            progress_pct=60,
-            detail=f"Built {len(segments)} transcript segments",
+            progress_pct=20,
+            detail="Running parallel audio and visual frame branches",
         )
 
-        # 3. EMBEDDING + AUTO-CHAPTERS
-        await repository.update_job_stage(
-            job_id,
-            status="EMBEDDING",
-            progress_pct=68,
-            detail=f"Embedding {len(segments)} segments with BGE-base",
-        )
-        embeddings = await embedder([seg.text for seg in segments], tracer, settings)
+        # 2. BRANCH A (Audio -> Whisper fan-out -> BGE -> Auto-Chapters)
+        async def _run_branch_a() -> tuple[int, int]:
+            nonlocal r2_staged
+            if acquired.tier == "youtube_captions":
+                async with tracer.span(
+                    "FANOUT_EXTRACT",
+                    "Normalize caption fallback words",
+                    hardware_tier="CPU",
+                ):
+                    segments = build_sentence_snapped_segments(acquired.fallback_words)
+            else:
+                dispatch_items: list[ChunkDispatchItem] = []
+                if acquired.audio_path is not None:
+                    specs = plan_audio_chunks(
+                        acquired.duration_sec,
+                        chunk_sec=settings.audio_chunk_sec,
+                        overlap_sec=settings.audio_overlap_sec,
+                    )
+                    chunk_dir = work_dir / "chunks"
+                    chunk_paths = await asyncio.to_thread(
+                        slice_audio_chunks,
+                        acquired.audio_path,
+                        specs,
+                        chunk_dir,
+                    )
+                    for spec, path in zip(specs, chunk_paths, strict=True):
+                        r2_key: str | None = None
+                        if settings.r2_configured:
+                            r2_key = f"{staging_prefix}chunk_{spec.chunk_index:03d}.mp3"
+                            await asyncio.to_thread(storage.upload_file, path, r2_key, "audio/mpeg")
+                            r2_staged = True
+                        dispatch_items.append(
+                            ChunkDispatchItem(spec=spec, local_path=path, r2_key=r2_key)
+                        )
 
-        async with tracer.span(
-            "EMBEDDING",
-            "Detect semantic chapters & persist",
-            hardware_tier="CPU",
-        ):
-            chapters = detect_semantic_chapters(segments, embeddings)
-            chapter_map: dict[int, int] = {}
-            chapter_rows: list[dict[str, Any]] = []
-            heatmap_color_map: dict[str, str] = {}
-
-            for ch in chapters:
-                heatmap_color_map[f"chapter:{ch.chapter_index}"] = ch.color_hex
-                chapter_rows.append(
-                    {
-                        "chapter_index": ch.chapter_index,
-                        "title": ch.title,
-                        "summary": ch.summary,
-                        "start_sec": ch.start_sec,
-                        "end_sec": ch.end_sec,
-                        "key_concepts": ch.key_concepts,
-                    }
+                chunk_results = await transcriber(dispatch_items, tracer, settings)
+                all_words = deduplicate_chunk_overlaps(
+                    chunk_results,
+                    overlap_sec=settings.audio_overlap_sec,
                 )
-                for seg_idx in ch.segment_indices:
-                    chapter_map[seg_idx] = ch.chapter_index
+                segments = build_sentence_snapped_segments(all_words)
 
-            segment_rows = _build_segment_rows(segments, embeddings, chapter_map)
-            await repository.save_chapters_and_segments(
-                workspace_id,
-                duration_sec=int(round(acquired.duration_sec)),
-                heatmap_color_map=heatmap_color_map,
-                chapters=chapter_rows,
-                segments=segment_rows,
+            if not segments:
+                raise MediaAcquisitionError("Transcription produced zero text segments.")
+
+            await repository.update_job_stage(
+                job_id,
+                status="EMBEDDING",
+                progress_pct=62,
+                detail=f"Embedding {len(segments)} transcript segments",
             )
+            embeddings = await embedder([seg.text for seg in segments], tracer, settings)
+
+            async with tracer.span(
+                "EMBEDDING",
+                "Detect semantic chapters & persist segments",
+                hardware_tier="CPU",
+            ):
+                chapters = detect_semantic_chapters(segments, embeddings)
+                chapter_map: dict[int, int] = {}
+                chapter_rows: list[dict[str, Any]] = []
+                heatmap_color_map: dict[str, str] = {}
+
+                for ch in chapters:
+                    heatmap_color_map[f"chapter:{ch.chapter_index}"] = ch.color_hex
+                    chapter_rows.append(
+                        {
+                            "chapter_index": ch.chapter_index,
+                            "title": ch.title,
+                            "summary": ch.summary,
+                            "start_sec": ch.start_sec,
+                            "end_sec": ch.end_sec,
+                            "key_concepts": ch.key_concepts,
+                        }
+                    )
+                    for seg_idx in ch.segment_indices:
+                        chapter_map[seg_idx] = ch.chapter_index
+
+                segment_rows = _build_segment_rows(segments, embeddings, chapter_map)
+                await repository.save_chapters_and_segments(
+                    workspace_id,
+                    duration_sec=int(round(acquired.duration_sec)),
+                    heatmap_color_map=heatmap_color_map,
+                    chapters=chapter_rows,
+                    segments=segment_rows,
+                )
+            return len(chapter_rows), len(segment_rows)
+
+        # 3. BRANCH B (Scene keyframes -> pHash dedup -> WebP R2 -> Qwen2.5-VL + SigLIP -> BGE)
+        async def _run_branch_b() -> int:
+            if acquired.video_path is None:
+                async with tracer.span(
+                    "FANOUT_EXTRACT",
+                    "Visual extraction skipped (no video stream)",
+                    hardware_tier="CPU",
+                ):
+                    return 0
+
+            async with tracer.span(
+                "FANOUT_EXTRACT",
+                "Detect scenes, pHash dedup & upload WebP keyframes",
+                hardware_tier="CPU",
+            ):
+                keyframes = await asyncio.to_thread(
+                    extract_and_upload_keyframes,
+                    video_path=acquired.video_path,
+                    duration_sec=acquired.duration_sec,
+                    workspace_id=workspace_id,
+                    work_dir=work_dir,
+                    settings=settings,
+                    storage=storage,
+                )
+
+            if not keyframes:
+                return 0
+
+            analyses = await frame_analyzer(keyframes, tracer, settings)
+            embed_inputs = [compose_frame_embedding_text(a) for a in analyses]
+            text_embeddings = await embedder(embed_inputs, tracer, settings)
+
+            async with tracer.span(
+                "EMBEDDING",
+                f"Persist {len(keyframes)} visual frames",
+                hardware_tier="CPU",
+            ):
+                frame_rows = _build_visual_frame_rows(keyframes, analyses, text_embeddings)
+                return int(await repository.save_visual_frames(workspace_id, frame_rows))
+
+        (chapters_count, segments_count), frames_count = await asyncio.gather(
+            _run_branch_a(),
+            _run_branch_b(),
+        )
 
         # 4. FINALIZE READY
         completed_at = datetime.now(UTC)
@@ -328,7 +428,8 @@ async def run_workspace_ingestion(
         await repository.finalize_job_ready(
             job_id,
             workspace_id,
-            video_segments_count=len(segment_rows),
+            video_segments_count=segments_count,
+            visual_frames_count=frames_count,
             peak_worker_count=int(summary["peak_worker_count"]),
             wall_clock_ms=int(summary["wall_clock_ms"]),
             cumulative_compute_ms=int(summary["cumulative_compute_ms"]),
@@ -338,8 +439,9 @@ async def run_workspace_ingestion(
         return {
             "status": "READY",
             "tier": acquired.tier,
-            "chapters_count": len(chapter_rows),
-            "segments_count": len(segment_rows),
+            "chapters_count": chapters_count,
+            "segments_count": segments_count,
+            "visual_frames_count": frames_count,
             **summary,
         }
     except Exception as exc:

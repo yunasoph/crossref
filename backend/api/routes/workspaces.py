@@ -19,6 +19,8 @@ from backend.db.repository import WorkspaceRepository
 from backend.schemas import (
     CreateWorkspaceRequest,
     CreateWorkspaceResponse,
+    VisualFrameListResponse,
+    VisualFrameOut,
     WorkspaceDetailResponse,
     WorkspaceListResponse,
     WorkspaceSummary,
@@ -148,6 +150,31 @@ async def get_workspace_trace(
             detail=f"Trace for workspace '{slug}' was not found.",
         )
     return WorkspaceTraceResponse.model_validate(trace)
+
+
+@router.get("/{slug}/frames", response_model=VisualFrameListResponse)
+async def list_workspace_frames(
+    slug: str,
+    frame_type: Literal[
+        "code_editor",
+        "terminal",
+        "architecture_diagram",
+        "equation",
+        "slide",
+        "speaker",
+    ]
+    | None = Query(default=None),  # noqa: B008
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+) -> VisualFrameListResponse:
+    """List extracted visual keyframes with VLM metadata and vector dimensions."""
+    rows = await repo.list_visual_frames(slug, frame_type=frame_type)
+    if rows is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{slug}' was not found.",
+        )
+    frames = [VisualFrameOut.model_validate(row) for row in rows]
+    return VisualFrameListResponse(workspace_slug=slug, total=len(frames), frames=frames)
 
 
 @router.post(

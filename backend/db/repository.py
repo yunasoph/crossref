@@ -621,12 +621,112 @@ class WorkspaceRepository:
                     )
         return len(chapters), len(segments)
 
+    async def save_visual_frames(
+        self,
+        workspace_id: UUID,
+        frames: list[dict[str, Any]],
+    ) -> int:
+        """Atomically replace visual_frames rows via bulk Postgres COPY."""
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "DELETE FROM visual_frames WHERE workspace_id = %s;",
+                        (workspace_id,),
+                    )
+                    if frames:
+                        async with cur.copy(
+                            """
+                            COPY visual_frames (
+                                id, workspace_id, timestamp_sec, frame_url, frame_type,
+                                caption, ocr_text, detected_symbols, detected_files,
+                                text_embedding, visual_embedding
+                            ) FROM STDIN
+                            """
+                        ) as copy:
+                            for frame in frames:
+                                vis_literal = frame.get("visual_embedding_literal")
+                                if frame["frame_type"] == "speaker":
+                                    vis_literal = None
+                                await copy.write_row(
+                                    (
+                                        frame.get("id") or uuid4(),
+                                        workspace_id,
+                                        float(frame["timestamp_sec"]),
+                                        str(frame["frame_url"]),
+                                        str(frame["frame_type"]),
+                                        str(frame["caption"]),
+                                        str(frame.get("ocr_text") or ""),
+                                        list(frame.get("detected_symbols") or []),
+                                        list(frame.get("detected_files") or []),
+                                        str(frame["text_embedding_literal"]),
+                                        str(vis_literal) if vis_literal is not None else None,
+                                    )
+                                )
+        return len(frames)
+
+    async def list_visual_frames(
+        self,
+        slug: str,
+        *,
+        frame_type: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """List extracted visual_frames for a workspace slug, optionally filtered by frame_type."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id FROM workspaces WHERE slug = %s;",
+                    (slug,),
+                )
+                ws = await cur.fetchone()
+                if ws is None:
+                    return None
+                ws_id: UUID = ws["id"]
+
+                if frame_type is not None:
+                    await cur.execute(
+                        """
+                        SELECT
+                            id, timestamp_sec, frame_url, frame_type, caption,
+                            ocr_text, detected_symbols, detected_files,
+                            vector_dims(text_embedding) AS text_embedding_dim,
+                            CASE
+                                WHEN visual_embedding IS NULL THEN NULL
+                                ELSE vector_dims(visual_embedding)
+                            END AS visual_embedding_dim
+                        FROM visual_frames
+                        WHERE workspace_id = %s AND frame_type = %s
+                        ORDER BY timestamp_sec ASC;
+                        """,
+                        (ws_id, frame_type),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT
+                            id, timestamp_sec, frame_url, frame_type, caption,
+                            ocr_text, detected_symbols, detected_files,
+                            vector_dims(text_embedding) AS text_embedding_dim,
+                            CASE
+                                WHEN visual_embedding IS NULL THEN NULL
+                                ELSE vector_dims(visual_embedding)
+                            END AS visual_embedding_dim
+                        FROM visual_frames
+                        WHERE workspace_id = %s
+                        ORDER BY timestamp_sec ASC;
+                        """,
+                        (ws_id,),
+                    )
+                rows = await cur.fetchall()
+        return [dict(row) for row in rows]
+
     async def finalize_job_ready(
         self,
         job_id: UUID,
         workspace_id: UUID,
         *,
         video_segments_count: int,
+        visual_frames_count: int = 0,
         peak_worker_count: int,
         wall_clock_ms: int,
         cumulative_compute_ms: int,
@@ -644,6 +744,7 @@ class WorkspaceRepository:
                             progress_pct = 100,
                             current_stage_detail = 'Ready',
                             video_segments_count = %s,
+                            visual_frames_count = %s,
                             peak_worker_count = %s,
                             wall_clock_ms = %s,
                             cumulative_compute_ms = %s,
@@ -654,6 +755,7 @@ class WorkspaceRepository:
                         """,
                         (
                             int(video_segments_count),
+                            int(visual_frames_count),
                             max(1, int(peak_worker_count)),
                             max(0, int(wall_clock_ms)),
                             max(0, int(cumulative_compute_ms)),
