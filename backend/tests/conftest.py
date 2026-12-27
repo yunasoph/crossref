@@ -26,6 +26,7 @@ class FakeWorkspaceRepository:
         self._spans: dict[UUID, dict[str, Any]] = {}
         self._segments: dict[UUID, list[dict[str, Any]]] = {}
         self._chapters: dict[UUID, list[dict[str, Any]]] = {}
+        self._frames: dict[UUID, list[dict[str, Any]]] = {}
         self.dispatched_jobs: list[tuple[UUID, UUID]] = []
 
     async def ping_db(self) -> tuple[bool, bool, float | None]:
@@ -256,12 +257,77 @@ class FakeWorkspaceRepository:
             ws["updated_at"] = datetime.now(UTC)
         return len(stored_chapters), len(segments)
 
+    async def save_visual_frames(
+        self,
+        workspace_id: UUID,
+        frames: list[dict[str, Any]],
+    ) -> int:
+        stored: list[dict[str, Any]] = []
+        for frame in frames:
+            vis_lit = frame.get("visual_embedding_literal")
+            if frame["frame_type"] == "speaker":
+                vis_lit = None
+            text_dim = len(str(frame["text_embedding_literal"]).strip("[]").split(","))
+            vis_dim = (
+                len(str(vis_lit).strip("[]").split(","))
+                if vis_lit is not None
+                else None
+            )
+            stored.append(
+                {
+                    "id": uuid4(),
+                    "timestamp_sec": float(frame["timestamp_sec"]),
+                    "frame_url": str(frame["frame_url"]),
+                    "frame_type": str(frame["frame_type"]),
+                    "caption": str(frame["caption"]),
+                    "ocr_text": str(frame.get("ocr_text") or ""),
+                    "detected_symbols": list(frame.get("detected_symbols") or []),
+                    "detected_files": list(frame.get("detected_files") or []),
+                    "text_embedding_dim": text_dim,
+                    "visual_embedding_dim": vis_dim,
+                    "text_embedding_literal": frame["text_embedding_literal"],
+                    "visual_embedding_literal": vis_lit,
+                }
+            )
+        self._frames[workspace_id] = stored
+        return len(stored)
+
+    async def list_visual_frames(
+        self,
+        slug: str,
+        *,
+        frame_type: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        ws = self._workspaces.get(slug)
+        if ws is None:
+            return None
+        rows = list(self._frames.get(ws["id"], []))
+        if frame_type is not None:
+            rows = [r for r in rows if r["frame_type"] == frame_type]
+        rows.sort(key=lambda r: r["timestamp_sec"])
+        return [
+            {
+                "id": r["id"],
+                "timestamp_sec": r["timestamp_sec"],
+                "frame_url": r["frame_url"],
+                "frame_type": r["frame_type"],
+                "caption": r["caption"],
+                "ocr_text": r["ocr_text"],
+                "detected_symbols": r["detected_symbols"],
+                "detected_files": r["detected_files"],
+                "text_embedding_dim": r["text_embedding_dim"],
+                "visual_embedding_dim": r["visual_embedding_dim"],
+            }
+            for r in rows
+        ]
+
     async def finalize_job_ready(
         self,
         job_id: UUID,
         workspace_id: UUID,
         *,
         video_segments_count: int,
+        visual_frames_count: int = 0,
         peak_worker_count: int,
         wall_clock_ms: int,
         cumulative_compute_ms: int,
@@ -273,6 +339,7 @@ class FakeWorkspaceRepository:
         job["progress_pct"] = 100
         job["current_stage_detail"] = "Ready"
         job["video_segments_count"] = int(video_segments_count)
+        job["visual_frames_count"] = int(visual_frames_count)
         job["peak_worker_count"] = max(1, int(peak_worker_count))
         job["wall_clock_ms"] = int(wall_clock_ms)
         job["cumulative_compute_ms"] = int(cumulative_compute_ms)
