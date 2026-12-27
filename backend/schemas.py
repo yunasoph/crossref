@@ -149,3 +149,55 @@ class WorkspaceDetailResponse(BaseModel):
 class CreateWorkspaceResponse(BaseModel):
     job_id: UUID
     workspace: WorkspaceDetailResponse
+
+
+class TraceSpanOut(BaseModel):
+    id: UUID
+    stage: str
+    label: str
+    worker_id: str
+    hardware_tier: Literal["CPU", "GPU_T4", "GPU_L4"]
+    start_offset_ms: int
+    end_offset_ms: int
+    duration_ms: int
+    cold_start_ms: int
+    status: Literal["RUNNING", "COMPLETED", "FAILED"]
+    estimated_cost_usd: float
+
+
+class TraceArtifactCounts(BaseModel):
+    video_segments: int = 0
+    visual_frames: int = 0
+    companion_chunks: int = 0
+    cross_links: int = 0
+    drift_events: int = 0
+
+
+class WorkspaceTraceResponse(BaseModel):
+    workspace_id: UUID
+    workspace_slug: str
+    workspace_status: Literal["QUEUED", "PROCESSING", "READY", "FAILED"]
+    job_id: UUID
+    job_kind: Literal["FULL_WORKSPACE", "ATTACH_COMPANION"]
+    job_status: Literal[
+        "QUEUED",
+        "ACQUIRING",
+        "FANOUT_EXTRACT",
+        "EMBEDDING",
+        "LINKING",
+        "DRIFT_ANALYSIS",
+        "READY",
+        "FAILED",
+    ]
+    progress_pct: int
+    current_stage_detail: str | None = None
+    wall_clock_ms: int | None = None
+    cumulative_compute_ms: int | None = None
+    parallel_speedup_ratio: float = 1.0
+    peak_worker_count: int = 1
+    estimated_cost_usd: float = 0.0
+    error_message: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    counts: TraceArtifactCounts
+    spans: list[TraceSpanOut] = Field(default_factory=list)

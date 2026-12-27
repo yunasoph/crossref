@@ -5,10 +5,16 @@ from __future__ import annotations
 import posixpath
 from typing import Literal
 from urllib.parse import urlparse
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from backend.api.deps import get_repository, require_db_configured
+from backend.api.deps import (
+    JobDispatcher,
+    get_job_dispatcher,
+    get_repository,
+    require_db_configured,
+)
 from backend.db.repository import WorkspaceRepository
 from backend.schemas import (
     CreateWorkspaceRequest,
@@ -16,6 +22,7 @@ from backend.schemas import (
     WorkspaceDetailResponse,
     WorkspaceListResponse,
     WorkspaceSummary,
+    WorkspaceTraceResponse,
 )
 
 router = APIRouter(
@@ -127,6 +134,22 @@ async def get_workspace(
     return WorkspaceDetailResponse.model_validate(row)
 
 
+@router.get("/{slug}/trace", response_model=WorkspaceTraceResponse)
+async def get_workspace_trace(
+    slug: str,
+    job_id: UUID | None = Query(default=None),  # noqa: B008
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+) -> WorkspaceTraceResponse:
+    """Return full waterfall trace spans, speedup ratio, and cost estimate for a workspace job."""
+    trace = await repo.get_workspace_trace(slug, job_id=job_id)
+    if trace is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Trace for workspace '{slug}' was not found.",
+        )
+    return WorkspaceTraceResponse.model_validate(trace)
+
+
 @router.post(
     "",
     response_model=CreateWorkspaceResponse,
@@ -135,8 +158,9 @@ async def get_workspace(
 async def create_workspace(
     payload: CreateWorkspaceRequest,
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    dispatch_job: JobDispatcher = Depends(get_job_dispatcher),  # noqa: B008
 ) -> CreateWorkspaceResponse:
-    """Create a QUEUED workspace and ingestion job (Phase 2 wires async Modal dispatch)."""
+    """Create a QUEUED workspace and ingestion job, then dispatch async ingestion."""
     video_source_type = _infer_video_source_type(payload.video_url, payload.video_source_type)
     title = _derive_title(payload)
     companions = _normalize_companions(payload)
@@ -149,6 +173,7 @@ async def create_workspace(
         video_url=payload.video_url.strip(),
         companions=companions,
     )
+    await dispatch_job(workspace_row["id"], job_id)
     return CreateWorkspaceResponse(
         job_id=job_id,
         workspace=WorkspaceDetailResponse.model_validate(workspace_row),

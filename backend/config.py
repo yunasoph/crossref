@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,7 +17,7 @@ _R2_PLACEHOLDER_VALUES = {
 
 
 class Settings(BaseSettings):
-    """Runtime settings for CrossRef FastAPI gateway and CLI tools."""
+    """Runtime settings for CrossRef FastAPI gateway, pipeline workers, and CLI tools."""
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
@@ -38,6 +39,15 @@ class Settings(BaseSettings):
 
     max_pdf_upload_bytes: int = 50 * 1024 * 1024
     max_video_upload_bytes: int = 2 * 1024 * 1024 * 1024
+
+    pipeline_dispatch_mode: Literal["auto", "modal", "local", "disabled"] = "auto"
+    max_video_duration_sec: int = 3600
+    audio_chunk_sec: float = 300.0
+    audio_overlap_sec: float = 5.0
+    whisper_model_name: str = "Systran/faster-distil-whisper-large-v3"
+    bge_model_name: str = "BAAI/bge-base-en-v1.5"
+    ytdlp_proxy: str = ""
+    ytdlp_cookies_b64: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -9,11 +9,12 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend import __version__
-from backend.api.deps import AppRuntimeState
-from backend.api.routes import health, uploads, workspaces
+from backend.api.deps import AppRuntimeState, JobDispatcher
+from backend.api.routes import health, jobs, uploads, workspaces
 from backend.config import Settings, get_settings
 from backend.db.pool import DatabasePoolManager, ensure_windows_selector_event_loop
 from backend.db.repository import WorkspaceRepository
+from backend.pipeline.orchestrator import build_default_dispatcher
 from backend.storage.r2 import R2Presigner
 
 ensure_windows_selector_event_loop()
@@ -24,12 +25,18 @@ def create_app(
     *,
     repository: WorkspaceRepository | None = None,
     presigner: R2Presigner | None = None,
+    job_dispatcher: JobDispatcher | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
     pool_manager = DatabasePoolManager()
     resolved_repo = repository or WorkspaceRepository(pool_manager)
     resolved_presigner = presigner or R2Presigner(resolved_settings)
+    resolved_dispatcher = job_dispatcher or build_default_dispatcher(
+        resolved_repo,
+        resolved_settings,
+        resolved_presigner,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -51,6 +58,7 @@ def create_app(
         settings=resolved_settings,
         repository=resolved_repo,
         presigner=resolved_presigner,
+        dispatch_job=resolved_dispatcher,
     )
 
     application.add_middleware(
@@ -64,6 +72,7 @@ def create_app(
     application.include_router(health.router, prefix="/api/v1")
     application.include_router(uploads.router, prefix="/api/v1")
     application.include_router(workspaces.router, prefix="/api/v1")
+    application.include_router(jobs.router, prefix="/api/v1")
 
     return application
 
