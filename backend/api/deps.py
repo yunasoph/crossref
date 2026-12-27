@@ -1,0 +1,53 @@
+"""Shared FastAPI dependencies and container runtime state."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from fastapi import HTTPException, Request, status
+
+from backend.config import Settings
+from backend.db.repository import WorkspaceRepository
+from backend.storage.r2 import R2Presigner
+
+
+@dataclass
+class AppRuntimeState:
+    """Mutable per-container state tracked on app.state."""
+
+    settings: Settings
+    repository: WorkspaceRepository
+    presigner: R2Presigner
+    first_health_check_pending: bool = True
+
+    def consume_cold_start_flag(self) -> bool:
+        """Return True on the first health probe after container boot, False thereafter."""
+        if self.first_health_check_pending:
+            self.first_health_check_pending = False
+            return True
+        return False
+
+
+def get_runtime_state(request: Request) -> AppRuntimeState:
+    state: AppRuntimeState = request.app.state.runtime
+    return state
+
+
+def get_app_settings(request: Request) -> Settings:
+    return get_runtime_state(request).settings
+
+
+def get_repository(request: Request) -> WorkspaceRepository:
+    return get_runtime_state(request).repository
+
+
+def get_presigner(request: Request) -> R2Presigner:
+    return get_runtime_state(request).presigner
+
+
+def require_db_configured(request: Request) -> None:
+    if not get_app_settings(request).db_configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="DATABASE_URL is not configured on this server.",
+        )

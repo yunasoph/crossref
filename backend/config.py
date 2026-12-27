@@ -1,0 +1,71 @@
+"""Typed application configuration backed by environment variables."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DB_PLACEHOLDER_MARKERS = ("ep-example-123456", "user:password@")
+_R2_PLACEHOLDER_VALUES = {
+    "",
+    "your_cloudflare_account_id",
+    "your_r2_access_key_id",
+    "your_r2_secret_access_key",
+}
+
+
+class Settings(BaseSettings):
+    """Runtime settings for CrossRef FastAPI gateway and CLI tools."""
+
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_env: str = "development"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+
+    database_url: str = ""
+
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_bucket_name: str = "crossref-media"
+    r2_public_base_url: str = ""
+    r2_presign_expires_sec: int = 3600
+
+    max_pdf_upload_bytes: int = 50 * 1024 * 1024
+    max_video_upload_bytes: int = 2 * 1024 * 1024 * 1024
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def db_configured(self) -> bool:
+        url = self.database_url.strip()
+        if not url:
+            return False
+        return not any(marker in url for marker in _DB_PLACEHOLDER_MARKERS)
+
+    @property
+    def r2_configured(self) -> bool:
+        return (
+            self.r2_account_id.strip() not in _R2_PLACEHOLDER_VALUES
+            and self.r2_access_key_id.strip() not in _R2_PLACEHOLDER_VALUES
+            and self.r2_secret_access_key.strip() not in _R2_PLACEHOLDER_VALUES
+            and bool(self.r2_bucket_name.strip())
+        )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached settings instance."""
+    return Settings()
+
+
+def reset_settings_cache() -> None:
+    """Clear the cached settings instance (used in tests)."""
+    get_settings.cache_clear()

@@ -1,0 +1,71 @@
+"""FastAPI application factory and ASGI entrypoint for CrossRef."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from backend import __version__
+from backend.api.deps import AppRuntimeState
+from backend.api.routes import health, uploads, workspaces
+from backend.config import Settings, get_settings
+from backend.db.pool import DatabasePoolManager, ensure_windows_selector_event_loop
+from backend.db.repository import WorkspaceRepository
+from backend.storage.r2 import R2Presigner
+
+ensure_windows_selector_event_loop()
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    repository: WorkspaceRepository | None = None,
+    presigner: R2Presigner | None = None,
+) -> FastAPI:
+    """Build and configure the FastAPI application instance."""
+    resolved_settings = settings or get_settings()
+    pool_manager = DatabasePoolManager()
+    resolved_repo = repository or WorkspaceRepository(pool_manager)
+    resolved_presigner = presigner or R2Presigner(resolved_settings)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if repository is None and resolved_settings.db_configured:
+            await pool_manager.open(resolved_settings.database_url)
+        try:
+            yield
+        finally:
+            if repository is None:
+                await pool_manager.close()
+
+    application = FastAPI(
+        title="CrossRef API",
+        version=__version__,
+        description="Serverless Video-First Multi-Modal Intelligence Studio API",
+        lifespan=lifespan,
+    )
+    application.state.runtime = AppRuntimeState(
+        settings=resolved_settings,
+        repository=resolved_repo,
+        presigner=resolved_presigner,
+    )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=resolved_settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    application.include_router(health.router, prefix="/api/v1")
+    application.include_router(uploads.router, prefix="/api/v1")
+    application.include_router(workspaces.router, prefix="/api/v1")
+
+    return application
+
+
+app = create_app()
