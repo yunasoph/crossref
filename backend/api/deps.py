@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from uuid import UUID
 
 from fastapi import HTTPException, Request, status
 
 from backend.config import Settings
 from backend.db.repository import WorkspaceRepository
 from backend.storage.r2 import R2Presigner
+
+JobDispatcher = Callable[[UUID, UUID], Awaitable[None]]
 
 
 @dataclass
@@ -18,6 +22,7 @@ class AppRuntimeState:
     settings: Settings
     repository: WorkspaceRepository
     presigner: R2Presigner
+    dispatch_job: JobDispatcher
     first_health_check_pending: bool = True
 
     def consume_cold_start_flag(self) -> bool:
@@ -43,6 +48,10 @@ def get_repository(request: Request) -> WorkspaceRepository:
 
 def get_presigner(request: Request) -> R2Presigner:
     return get_runtime_state(request).presigner
+
+
+def get_job_dispatcher(request: Request) -> JobDispatcher:
+    return get_runtime_state(request).dispatch_job
 
 
 def require_db_configured(request: Request) -> None:
