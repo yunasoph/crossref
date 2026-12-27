@@ -49,6 +49,17 @@ class Settings(BaseSettings):
     ytdlp_proxy: str = ""
     ytdlp_cookies_b64: str = ""
 
+    scene_change_threshold: float = 0.28
+    min_keyframe_spacing_sec: float = 4.0
+    max_keyframes_per_hour: int = 60
+    max_keyframes_per_video: int = 60
+    phash_dedup_max_distance: int = 5
+    webp_max_width: int = 1280
+    webp_quality: int = 80
+    vision_batch_size: int = 8
+    vlm_model_name: str = "Qwen/Qwen2.5-VL-7B-Instruct"
+    siglip_model_name: str = "google/siglip-base-patch16-384"
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

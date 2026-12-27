@@ -20,6 +20,8 @@ dependencies = [
     "youtube-transcript-api>=1.0.0,<2.0.0",
     "imageio-ffmpeg>=0.5.1",
     "fastembed>=0.4.0",
+    "Pillow>=10.4.0",
+    "ImageHash>=4.3.1",
     "modal>=0.68.0",
 ]
 
@@ -88,6 +90,16 @@ module = [
     "faster_whisper.*",
     "sentence_transformers",
     "sentence_transformers.*",
+    "PIL",
+    "PIL.*",
+    "imagehash",
+    "imagehash.*",
+    "torch",
+    "torch.*",
+    "transformers",
+    "transformers.*",
+    "qwen_vl_utils",
+    "qwen_vl_utils.*",
 ]
 ignore_missing_imports = true
 follow_untyped_imports = true
