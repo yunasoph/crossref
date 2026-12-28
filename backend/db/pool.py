@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import selectors
 import sys
 import time
 from collections.abc import AsyncIterator
@@ -13,6 +14,11 @@ import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+
+
+def create_selector_event_loop() -> asyncio.AbstractEventLoop:
+    """Create a SelectorEventLoop for uvicorn's loop factory on Windows."""
+    return asyncio.SelectorEventLoop(selectors.SelectSelector())
 
 
 def ensure_windows_selector_event_loop() -> None:
