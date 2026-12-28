@@ -10,9 +10,10 @@ from fastapi import HTTPException, Request, status
 
 from backend.config import Settings
 from backend.db.repository import WorkspaceRepository
-from backend.storage.r2 import R2Presigner
+from backend.storage.s3 import S3ObjectStorage
 
 JobDispatcher = Callable[[UUID, UUID], Awaitable[None]]
+CompanionDispatcher = Callable[[UUID, UUID, UUID], Awaitable[None]]
 
 
 @dataclass
@@ -21,8 +22,9 @@ class AppRuntimeState:
 
     settings: Settings
     repository: WorkspaceRepository
-    presigner: R2Presigner
+    presigner: S3ObjectStorage
     dispatch_job: JobDispatcher
+    dispatch_companion: CompanionDispatcher
     first_health_check_pending: bool = True
 
     def consume_cold_start_flag(self) -> bool:
@@ -46,12 +48,16 @@ def get_repository(request: Request) -> WorkspaceRepository:
     return get_runtime_state(request).repository
 
 
-def get_presigner(request: Request) -> R2Presigner:
+def get_presigner(request: Request) -> S3ObjectStorage:
     return get_runtime_state(request).presigner
 
 
 def get_job_dispatcher(request: Request) -> JobDispatcher:
     return get_runtime_state(request).dispatch_job
+
+
+def get_companion_dispatcher(request: Request) -> CompanionDispatcher:
+    return get_runtime_state(request).dispatch_companion
 
 
 def require_db_configured(request: Request) -> None:

@@ -10,7 +10,9 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from backend.api.deps import (
+    CompanionDispatcher,
     JobDispatcher,
+    get_companion_dispatcher,
     get_job_dispatcher,
     get_presigner,
     get_repository,
@@ -18,13 +20,21 @@ from backend.api.deps import (
 )
 from backend.db.repository import WorkspaceRepository
 from backend.schemas import (
+    AttachCompanionRequest,
+    AttachCompanionResponse,
+    CodeDriftEventOut,
+    CompanionChunkSpanOut,
+    CompanionItemResponse,
+    CompanionSourceOut,
     CreateWorkspaceRequest,
     CreateWorkspaceResponse,
     VisualFrameListResponse,
     VisualFrameOut,
     WorkspaceDetailResponse,
+    WorkspaceDriftResponse,
     WorkspaceListResponse,
     WorkspaceSummary,
+    WorkspaceTimelineResponse,
     WorkspaceTraceResponse,
 )
 from backend.storage.s3 import S3ObjectStorage
@@ -183,6 +193,166 @@ async def list_workspace_frames(
         for row in rows
     ]
     return VisualFrameListResponse(workspace_slug=slug, total=len(frames), frames=frames)
+
+
+@router.post(
+    "/{slug}/companions",
+    response_model=AttachCompanionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def attach_companion(
+    slug: str,
+    payload: AttachCompanionRequest,
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    dispatch_companion: CompanionDispatcher = Depends(get_companion_dispatcher),  # noqa: B008
+) -> AttachCompanionResponse:
+    """Attach a PDF or GitHub repo to an existing workspace without re-transcribing video."""
+    url = payload.source_url.strip()
+    default_title = posixpath.basename(urlparse(url).path.rstrip("/")) or (
+        "PDF Companion" if payload.source_type == "pdf" else "GitHub Repository"
+    )
+    title = (payload.title or default_title).strip()
+
+    created = await repo.create_attach_companion_job(
+        slug,
+        source_type=payload.source_type,
+        title=title,
+        source_url=url,
+    )
+    if created is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{slug}' was not found.",
+        )
+    ws_row, comp_row, job_id = created
+    await dispatch_companion(ws_row["id"], job_id, comp_row["id"])
+    return AttachCompanionResponse(
+        job_id=job_id,
+        companion=CompanionSourceOut.model_validate(comp_row),
+    )
+
+
+@router.get("/{slug}/timeline", response_model=WorkspaceTimelineResponse)
+async def get_workspace_timeline(
+    slug: str,
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    storage: S3ObjectStorage = Depends(get_presigner),  # noqa: B008
+) -> WorkspaceTimelineResponse:
+    """Return adaptive Follow-Along intervals, chapters, keyframes, heatmap, and drift."""
+    timeline = await repo.get_workspace_timeline(slug)
+    if timeline is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{slug}' was not found.",
+        )
+
+    for kf in timeline["keyframes"]:
+        kf["frame_url"] = storage.resolve_read_url(kf["frame_url"])
+    for fa in timeline["follow_along"]:
+        if fa.get("preview_image_url"):
+            fa["preview_image_url"] = storage.resolve_read_url(str(fa["preview_image_url"]))
+
+    return WorkspaceTimelineResponse.model_validate(timeline)
+
+
+@router.get("/{slug}/drift", response_model=WorkspaceDriftResponse)
+async def list_workspace_drift(
+    slug: str,
+    drift_status: Literal[
+        "EXACT_MATCH",
+        "RENAMED_OR_MOVED",
+        "SIGNATURE_CHANGED",
+        "REMOVED",
+    ]
+    | None = Query(default=None),  # noqa: B008
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+) -> WorkspaceDriftResponse:
+    """Return all code_drift_events detected for GitHub companions on this workspace."""
+    rows = await repo.list_workspace_drift(slug, drift_status=drift_status)
+    if rows is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{slug}' was not found.",
+        )
+    events = [CodeDriftEventOut.model_validate(row) for row in rows]
+    counts: dict[str, int] = {}
+    for ev in events:
+        counts[ev.drift_status] = counts.get(ev.drift_status, 0) + 1
+    return WorkspaceDriftResponse(
+        workspace_slug=slug,
+        total=len(events),
+        counts_by_status=counts,
+        events=events,
+    )
+
+
+@router.get(
+    "/{slug}/companions/{source_id}/item",
+    response_model=CompanionItemResponse,
+)
+async def get_companion_item(
+    slug: str,
+    source_id: UUID,
+    locator: str = Query(..., min_length=1, max_length=512),  # noqa: B008
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    storage: S3ObjectStorage = Depends(get_presigner),  # noqa: B008
+) -> CompanionItemResponse:
+    """Return full GitHub file content or PDF page text + WebP preview thumbnail."""
+    item = await repo.get_companion_item(slug, source_id, locator)
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Companion item '{locator}' not found on workspace '{slug}'.",
+        )
+
+    chunks_out: list[CompanionChunkSpanOut] = []
+    preview_url: str | None = None
+    language: str | None = None
+    page_number: int | None = None
+    commit_sha: str | None = item["source_metadata"].get("commit_sha")
+
+    for ch in item["chunks"]:
+        ch_preview = ch.get("preview_image_url")
+        if ch_preview:
+            ch_preview = storage.resolve_read_url(str(ch_preview))
+            if preview_url is None:
+                preview_url = ch_preview
+        meta = ch.get("metadata") or {}
+        if language is None and meta.get("language"):
+            language = str(meta["language"])
+        if page_number is None and meta.get("page_number") is not None:
+            page_number = int(meta["page_number"])
+        chunks_out.append(
+            CompanionChunkSpanOut.model_validate({**ch, "preview_image_url": ch_preview})
+        )
+
+    full_content = "\n\n".join(c.content for c in chunks_out)
+    if item["source_type"] == "github" and storage._settings.storage_configured:
+        import tempfile
+        from pathlib import Path
+
+        key = f"workspaces/{item['workspace_id']}/companions/{source_id}/files/{locator}"
+        try:
+            with tempfile.TemporaryDirectory(prefix="cr_file_") as tmp:
+                dest = Path(tmp) / "file.txt"
+                storage.download_to_path(key, dest)
+                full_content = dest.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    return CompanionItemResponse(
+        workspace_slug=slug,
+        source_id=item["source_id"],
+        source_type=item["source_type"],
+        title=item["title"],
+        locator=locator,
+        content=full_content,
+        preview_image_url=preview_url,
+        language=language,
+        page_number=page_number,
+        commit_sha=commit_sha,
+        chunks=chunks_out,
+    )
 
 
 @router.post(

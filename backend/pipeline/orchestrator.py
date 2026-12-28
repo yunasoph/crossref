@@ -1,4 +1,4 @@
-"""End-to-end Phase 2 & 3 workspace ingestion orchestrator (concurrent Audio + Vision)."""
+"""End-to-end Phase 2, 3 & 4 ingestion orchestrator (Audio, Vision, Companions, Linker, Drift)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,11 @@ from typing import Any
 from uuid import UUID
 
 from backend.config import Settings
+from backend.pipeline.adapters import (
+    GitHubASTAdapter,
+    PDFLayoutAdapter,
+    safe_rmtree,
+)
 from backend.pipeline.audio import (
     AudioChunkSpec,
     ChunkTranscriptResult,
@@ -27,7 +32,9 @@ from backend.pipeline.audio import (
     slice_audio_chunks,
 )
 from backend.pipeline.chapters import detect_semantic_chapters
+from backend.pipeline.drift import detect_code_drift
 from backend.pipeline.embedder import embed_texts_onnx, format_pgvector
+from backend.pipeline.linker import align_modality, build_companion_heatmap_colors
 from backend.pipeline.tracer import (
     JobTracer,
     claim_cold_start_ms,
@@ -41,7 +48,7 @@ from backend.pipeline.vision import (
     compose_frame_embedding_text,
     extract_and_upload_keyframes,
 )
-from backend.storage.r2 import R2Presigner
+from backend.storage.s3 import S3ObjectStorage
 
 
 @dataclass(frozen=True)
@@ -233,18 +240,228 @@ def _build_visual_frame_rows(
     return rows
 
 
+async def process_companion_source(
+    *,
+    repository: Any,
+    settings: Settings,
+    storage: S3ObjectStorage,
+    workspace_id: UUID,
+    companion: dict[str, Any],
+    tracer: JobTracer,
+    embedder: EmbedTextsFn,
+    work_dir: Path,
+) -> tuple[int, int, int]:
+    """Ingest one PDF or GitHub companion source, re-link modality, and run drift analysis."""
+    source_id: UUID = companion["id"]
+    source_type = str(companion["source_type"])
+    source_url = str(companion["source_url"])
+    comp_dir = work_dir / f"companion_{source_id.hex[:8]}"
+
+    await repository.update_companion_source_status(source_id, status="PROCESSING")
+    adapter = (
+        PDFLayoutAdapter(settings, storage)
+        if source_type == "pdf"
+        else GitHubASTAdapter(settings, storage)
+    )
+
+    try:
+        async with tracer.span(
+            "FANOUT_EXTRACT",
+            f"Parse {source_type.upper()} companion ({companion.get('title') or source_id})",
+            hardware_tier="CPU",
+        ):
+            extracted = await asyncio.to_thread(
+                adapter.extract,
+                workspace_id=workspace_id,
+                source_id=source_id,
+                source_url=source_url,
+                work_dir=comp_dir,
+            )
+
+        embed_inputs = [chunk.to_embedding_text() for chunk in extracted.chunks]
+        embeddings = await embedder(embed_inputs, tracer, settings)
+
+        chunk_payloads: list[dict[str, Any]] = []
+        for chunk, emb in zip(extracted.chunks, embeddings, strict=True):
+            chunk_payloads.append(
+                {
+                    "source_type": chunk.source_type,
+                    "locator": chunk.locator,
+                    "title_or_symbol": chunk.title_or_symbol,
+                    "chunk_type": chunk.chunk_type,
+                    "start_pos": chunk.start_pos,
+                    "end_pos": chunk.end_pos,
+                    "content": chunk.content,
+                    "preview_image_url": chunk.preview_image_url,
+                    "metadata": chunk.metadata,
+                    "embedding_literal": format_pgvector(emb),
+                }
+            )
+
+        inserted_chunks = await repository.save_companion_chunks(
+            workspace_id,
+            source_id,
+            chunk_payloads,
+        )
+
+        # Cross-modal alignment (Video <-> PDF or Video <-> GitHub).
+        video_segs, vis_frames = await repository.load_video_features_for_linking(workspace_id)
+        all_modality_chunks = await repository.load_companion_chunks_for_linking(
+            workspace_id,
+            source_type=source_type,
+        )
+        cross_links_count = 0
+        async with tracer.span(
+            "LINKING",
+            f"Align video with {source_type.upper()} chunks",
+            hardware_tier="CPU",
+        ):
+            links = align_modality(
+                source_type=source_type,
+                video_segments=video_segs,
+                visual_frames=vis_frames,
+                companion_chunks=all_modality_chunks,
+            )
+            chunk_by_id = {c["id"]: c for c in all_modality_chunks}
+            heatmap_updates = build_companion_heatmap_colors(source_type, links, chunk_by_id)
+            cross_links_count = int(
+                await repository.save_cross_modal_links(
+                    workspace_id,
+                    source_type,
+                    links,
+                    heatmap_updates,
+                )
+            )
+
+        # Code Drift analysis (GitHub companions only).
+        drift_events_count = 0
+        if source_type == "github":
+            async with tracer.span(
+                "DRIFT_ANALYSIS",
+                "Compare video symbols against AST & git log",
+                hardware_tier="CPU",
+            ):
+                drift_events = await asyncio.to_thread(
+                    detect_code_drift,
+                    repo_dir=extracted.repo_dir,
+                    companion_chunks=inserted_chunks,
+                    video_segments=video_segs,
+                    visual_frames=vis_frames,
+                    max_commits=settings.drift_git_log_depth,
+                )
+                drift_events_count = int(
+                    await repository.save_code_drift_events(
+                        workspace_id,
+                        source_id,
+                        drift_events,
+                    )
+                )
+
+        await repository.update_companion_source_status(
+            source_id,
+            status="READY",
+            metadata=extracted.source_metadata,
+        )
+        return len(inserted_chunks), cross_links_count, drift_events_count
+    except Exception:
+        await repository.update_companion_source_status(source_id, status="FAILED")
+        raise
+    finally:
+        safe_rmtree(comp_dir)
+
+
+async def run_attach_companion_ingestion(
+    *,
+    repository: Any,
+    settings: Settings,
+    storage: S3ObjectStorage,
+    workspace_id: UUID,
+    job_id: UUID,
+    source_id: UUID,
+    embed_texts_fn: EmbedTextsFn | None = None,
+) -> dict[str, Any]:
+    """Attach & link a PDF or GitHub companion WITHOUT re-running Whisper or VLM."""
+    started_at = datetime.now(UTC)
+    tracer = JobTracer(repository, job_id, workspace_id, job_started_at=started_at)
+    embedder = embed_texts_fn or default_local_embed
+    work_dir = Path(tempfile.mkdtemp(prefix=f"crossref_comp_{job_id.hex[:8]}_"))
+
+    try:
+        companion = await repository.get_companion_source(workspace_id, source_id)
+        if companion is None:
+            raise RuntimeError(f"Companion source {source_id} not found.")
+
+        await repository.update_job_stage(
+            job_id,
+            status="FANOUT_EXTRACT",
+            progress_pct=15,
+            detail=f"Extracting {companion['source_type'].upper()} companion",
+            started_at=started_at,
+        )
+        chunks_count, links_count, drift_count = await process_companion_source(
+            repository=repository,
+            settings=settings,
+            storage=storage,
+            workspace_id=workspace_id,
+            companion=companion,
+            tracer=tracer,
+            embedder=embedder,
+            work_dir=work_dir,
+        )
+
+        completed_at = datetime.now(UTC)
+        wall_ms = max(1, int((completed_at - started_at).total_seconds() * 1000.0))
+        spans = await repository.list_trace_spans(job_id)
+        summary = compute_trace_summary(spans, wall_clock_ms=wall_ms)
+
+        await repository.finalize_job_ready(
+            job_id,
+            workspace_id,
+            companion_chunks_count=chunks_count,
+            cross_links_count=links_count,
+            drift_events_count=drift_count,
+            peak_worker_count=int(summary["peak_worker_count"]),
+            wall_clock_ms=int(summary["wall_clock_ms"]),
+            cumulative_compute_ms=int(summary["cumulative_compute_ms"]),
+            estimated_cost_usd=float(summary["estimated_cost_usd"]),
+            completed_at=completed_at,
+            preserve_workspace_ready=True,
+        )
+        return {
+            "status": "READY",
+            "source_id": str(source_id),
+            "companion_chunks_count": chunks_count,
+            "cross_links_count": links_count,
+            "drift_events_count": drift_count,
+            **summary,
+        }
+    except Exception as exc:
+        failed_at = datetime.now(UTC)
+        wall_ms = max(0, int((failed_at - started_at).total_seconds() * 1000.0))
+        await repository.finalize_job_failed(
+            job_id,
+            workspace_id,
+            error_message=str(exc),
+            wall_clock_ms=wall_ms,
+            completed_at=failed_at,
+        )
+        raise
+    finally:
+        safe_rmtree(work_dir)
+
+
 async def run_workspace_ingestion(
     *,
     repository: Any,
     settings: Settings,
-    storage: R2Presigner,
+    storage: S3ObjectStorage,
     workspace_id: UUID,
     job_id: UUID,
     transcribe_chunks_fn: TranscribeChunksFn | None = None,
     embed_texts_fn: EmbedTextsFn | None = None,
     analyze_frames_fn: AnalyzeFramesFn | None = None,
 ) -> dict[str, Any]:
-    """Execute Phase 2 & 3 ingestion with concurrent Branch A (audio) and Branch B (vision)."""
+    """Execute Phase 2-4 ingestion: concurrent Audio/Vision, then Companions/Linker/Drift."""
     started_at = datetime.now(UTC)
     tracer = JobTracer(repository, job_id, workspace_id, job_started_at=started_at)
     transcriber = transcribe_chunks_fn or default_local_transcribe
@@ -313,7 +530,7 @@ async def run_workspace_ingestion(
                     )
                     for spec, path in zip(specs, chunk_paths, strict=True):
                         r2_key: str | None = None
-                        if settings.r2_configured:
+                        if settings.storage_configured:
                             r2_key = f"{staging_prefix}chunk_{spec.chunk_index:03d}.mp3"
                             await asyncio.to_thread(storage.upload_file, path, r2_key, "audio/mpeg")
                             r2_staged = True
@@ -334,7 +551,7 @@ async def run_workspace_ingestion(
             await repository.update_job_stage(
                 job_id,
                 status="EMBEDDING",
-                progress_pct=62,
+                progress_pct=58,
                 detail=f"Embedding {len(segments)} transcript segments",
             )
             embeddings = await embedder([seg.text for seg in segments], tracer, settings)
@@ -374,7 +591,7 @@ async def run_workspace_ingestion(
                 )
             return len(chapter_rows), len(segment_rows)
 
-        # 3. BRANCH B (Scene keyframes -> pHash dedup -> WebP R2 -> Qwen2.5-VL + SigLIP -> BGE)
+        # 3. BRANCH B (Scene keyframes -> pHash dedup -> WebP -> Qwen2.5-VL + SigLIP -> BGE)
         async def _run_branch_b() -> int:
             if acquired.video_path is None:
                 async with tracer.span(
@@ -419,7 +636,35 @@ async def run_workspace_ingestion(
             _run_branch_b(),
         )
 
-        # 4. FINALIZE READY
+        # 4. OPTIONAL INITIAL COMPANIONS (PDF / GitHub -> Linker -> Code Drift)
+        companions = await repository.list_companion_sources(workspace_id)
+        total_comp_chunks = 0
+        total_cross_links = 0
+        total_drift_events = 0
+
+        if companions:
+            await repository.update_job_stage(
+                job_id,
+                status="LINKING",
+                progress_pct=82,
+                detail=f"Aligning {len(companions)} companion source(s)",
+            )
+            for comp in companions:
+                c_count, l_count, d_count = await process_companion_source(
+                    repository=repository,
+                    settings=settings,
+                    storage=storage,
+                    workspace_id=workspace_id,
+                    companion=comp,
+                    tracer=tracer,
+                    embedder=embedder,
+                    work_dir=work_dir,
+                )
+                total_comp_chunks += c_count
+                total_cross_links += l_count
+                total_drift_events += d_count
+
+        # 5. FINALIZE READY
         completed_at = datetime.now(UTC)
         wall_ms = max(1, int((completed_at - started_at).total_seconds() * 1000.0))
         spans = await repository.list_trace_spans(job_id)
@@ -430,6 +675,9 @@ async def run_workspace_ingestion(
             workspace_id,
             video_segments_count=segments_count,
             visual_frames_count=frames_count,
+            companion_chunks_count=total_comp_chunks,
+            cross_links_count=total_cross_links,
+            drift_events_count=total_drift_events,
             peak_worker_count=int(summary["peak_worker_count"]),
             wall_clock_ms=int(summary["wall_clock_ms"]),
             cumulative_compute_ms=int(summary["cumulative_compute_ms"]),
@@ -442,6 +690,9 @@ async def run_workspace_ingestion(
             "chapters_count": chapters_count,
             "segments_count": segments_count,
             "visual_frames_count": frames_count,
+            "companion_chunks_count": total_comp_chunks,
+            "cross_links_count": total_cross_links,
+            "drift_events_count": total_drift_events,
             **summary,
         }
     except Exception as exc:
@@ -470,7 +721,7 @@ _BACKGROUND_TASKS: set[asyncio.Task[object]] = set()
 def build_default_dispatcher(
     repository: Any,
     settings: Settings,
-    storage: R2Presigner,
+    storage: S3ObjectStorage,
 ) -> Callable[[UUID, UUID], Awaitable[None]]:
     """Build job dispatcher honoring PIPELINE_DISPATCH_MODE (auto/modal/local/disabled)."""
 
@@ -500,7 +751,49 @@ def build_default_dispatcher(
                     job_id=job_id,
                 )
             except Exception:
-                # Failure state is already recorded on the job/workspace rows.
+                pass
+
+        task: asyncio.Task[object] = asyncio.create_task(_run_local())
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+    return _dispatch
+
+
+def build_default_companion_dispatcher(
+    repository: Any,
+    settings: Settings,
+    storage: S3ObjectStorage,
+) -> Callable[[UUID, UUID, UUID], Awaitable[None]]:
+    """Build attach-later companion dispatcher honoring PIPELINE_DISPATCH_MODE."""
+
+    async def _dispatch(workspace_id: UUID, job_id: UUID, source_id: UUID) -> None:
+        mode = settings.pipeline_dispatch_mode
+        if mode == "disabled":
+            return
+
+        if mode in {"auto", "modal"}:
+            try:
+                import modal
+
+                fn = modal.Function.from_name("crossref", "attach_companion_job")
+                await fn.spawn.aio(str(workspace_id), str(job_id), str(source_id))
+                return
+            except Exception:
+                if mode == "modal":
+                    raise
+
+        async def _run_local() -> None:
+            try:
+                await run_attach_companion_ingestion(
+                    repository=repository,
+                    settings=settings,
+                    storage=storage,
+                    workspace_id=workspace_id,
+                    job_id=job_id,
+                    source_id=source_id,
+                )
+            except Exception:
                 pass
 
         task: asyncio.Task[object] = asyncio.create_task(_run_local())
