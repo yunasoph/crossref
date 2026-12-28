@@ -15,6 +15,7 @@ class HealthResponse(BaseModel):
     db_status: Literal["connected", "unconfigured", "error"]
     pgvector_installed: bool
     db_latency_ms: float | None = None
+    storage_configured: bool
     r2_configured: bool
     onnx_ready: bool
     cold_start: bool

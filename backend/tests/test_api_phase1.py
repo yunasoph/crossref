@@ -20,6 +20,7 @@ async def test_health_cold_start_and_cors(client: AsyncClient) -> None:
     assert body1["db_connected"] is True
     assert body1["db_status"] == "connected"
     assert body1["pgvector_installed"] is True
+    assert body1["storage_configured"] is True
     assert body1["r2_configured"] is True
     assert body1["onnx_ready"] is False
     assert body1["cold_start"] is True
@@ -50,6 +51,7 @@ async def test_health_degraded_when_unconfigured(unconfigured_settings: Settings
     assert body["status"] == "degraded"
     assert body["db_connected"] is False
     assert body["db_status"] == "unconfigured"
+    assert body["storage_configured"] is False
     assert body["r2_configured"] is False
 
 
@@ -79,11 +81,14 @@ async def test_presign_upload_valid_video_and_pdf(client: AsyncClient) -> None:
     assert vbody["upload_kind"] == "video"
     assert vbody["object_key"].startswith("uploads/video/")
     assert ".." not in vbody["object_key"]
-    assert vbody["public_url"].startswith("https://pub-test.r2.dev/uploads/video/")
+    assert vbody["public_url"].startswith(
+        "https://br-test.storage.c-1.us-east-1.aws.neon.tech/crossref-test/uploads/video/"
+    )
     assert vbody["required_headers"] == {"Content-Type": "video/mp4"}
 
     parsed = urlparse(vbody["upload_url"])
-    assert parsed.netloc == "testacct123456.r2.cloudflarestorage.com"
+    assert parsed.netloc == "br-test.storage.c-1.us-east-1.aws.neon.tech"
+    assert parsed.path.startswith("/crossref-test/uploads/video/")
     qs = parse_qs(parsed.query)
     assert qs.get("X-Amz-Algorithm") == ["AWS4-HMAC-SHA256"]
 
@@ -196,3 +201,19 @@ async def test_workspaces_create_list_detail_and_slug_collision(client: AsyncCli
 
     missing_res = await client.get("/api/v1/workspaces/does-not-exist")
     assert missing_res.status_code == 404
+
+
+def test_private_bucket_presigned_read_url(configured_settings: Settings) -> None:
+    from backend.storage.s3 import S3ObjectStorage
+
+    private_cfg = configured_settings.model_copy(update={"s3_sign_read_urls": True})
+    storage = S3ObjectStorage(private_cfg)
+    raw_url = (
+        "https://br-test.storage.c-1.us-east-1.aws.neon.tech/"
+        "crossref-test/workspaces/abc/frames/frame_000.webp"
+    )
+    signed = storage.resolve_read_url(raw_url)
+    parsed = urlparse(signed)
+    assert parsed.netloc == "br-test.storage.c-1.us-east-1.aws.neon.tech"
+    assert parsed.path == "/crossref-test/workspaces/abc/frames/frame_000.webp"
+    assert parse_qs(parsed.query).get("X-Amz-Algorithm") == ["AWS4-HMAC-SHA256"]
