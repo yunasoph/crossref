@@ -62,7 +62,10 @@ class Settings(BaseSettings):
 
     # Upload guardrails (500 MB default video cap for Neon Free 5 GB limit)
     max_pdf_upload_bytes: int = 50 * 1024 * 1024
+    max_pdf_pages: int = 250
     max_video_upload_bytes: int = 500 * 1024 * 1024
+    max_github_repo_bytes: int = 100 * 1024 * 1024
+    drift_git_log_depth: int = 150
 
     pipeline_dispatch_mode: Literal["auto", "modal", "local", "disabled"] = "auto"
     max_video_duration_sec: int = 3600
