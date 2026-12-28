@@ -228,3 +228,99 @@ class VisualFrameListResponse(BaseModel):
     workspace_slug: str
     total: int
     frames: list[VisualFrameOut]
+
+
+class AttachCompanionRequest(BaseModel):
+    source_type: Literal["pdf", "github"]
+    source_url: str = Field(..., min_length=3, max_length=2048)
+    title: str | None = Field(default=None, max_length=200)
+
+
+class AttachCompanionResponse(BaseModel):
+    job_id: UUID
+    companion: CompanionSourceOut
+
+
+class FollowAlongIntervalOut(BaseModel):
+    link_id: UUID
+    source_id: UUID
+    source_type: Literal["pdf", "github"]
+    companion_chunk_id: UUID
+    locator: str
+    title_or_symbol: str | None = None
+    chunk_type: str
+    start_pos: int
+    end_pos: int
+    preview_image_url: str | None = None
+    start_sec: float
+    end_sec: float
+    score: float
+    match_type: str
+    matched_terms: list[str] = Field(default_factory=list)
+
+
+class CodeDriftEventOut(BaseModel):
+    id: UUID
+    source_id: UUID
+    timestamp_sec: float
+    source_channel: Literal["transcript", "visual_ocr"]
+    video_symbol: str
+    video_file_hint: str | None = None
+    drift_status: Literal["EXACT_MATCH", "RENAMED_OR_MOVED", "SIGNATURE_CHANGED", "REMOVED"]
+    current_chunk_id: UUID | None = None
+    current_locator: str | None = None
+    current_symbol: str | None = None
+    current_start_pos: int | None = None
+    current_end_pos: int | None = None
+    commit_sha: str | None = None
+    commit_date: datetime | None = None
+    explanation: str
+
+
+class WorkspaceTimelineResponse(BaseModel):
+    workspace_slug: str
+    title: str
+    status: Literal["QUEUED", "PROCESSING", "READY", "FAILED"]
+    operating_mode: Literal["video_only", "video_pdf", "video_github", "video_both"]
+    video_source_type: Literal["youtube", "r2_upload"]
+    video_url: str
+    video_duration_sec: int | None = None
+    heatmap_color_map: dict[str, Any] = Field(default_factory=dict)
+    companions: list[CompanionSourceOut] = Field(default_factory=list)
+    chapters: list[VideoChapterOut] = Field(default_factory=list)
+    keyframes: list[VisualFrameOut] = Field(default_factory=list)
+    follow_along: list[FollowAlongIntervalOut] = Field(default_factory=list)
+    drift_events: list[CodeDriftEventOut] = Field(default_factory=list)
+
+
+class WorkspaceDriftResponse(BaseModel):
+    workspace_slug: str
+    total: int
+    counts_by_status: dict[str, int] = Field(default_factory=dict)
+    events: list[CodeDriftEventOut] = Field(default_factory=list)
+
+
+class CompanionChunkSpanOut(BaseModel):
+    id: UUID
+    locator: str
+    title_or_symbol: str | None = None
+    chunk_type: str
+    start_pos: int
+    end_pos: int
+    content: str
+    preview_image_url: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class CompanionItemResponse(BaseModel):
+    workspace_slug: str
+    source_id: UUID
+    source_type: Literal["pdf", "github"]
+    title: str
+    locator: str
+    content: str
+    preview_image_url: str | None = None
+    language: str | None = None
+    page_number: int | None = None
+    commit_sha: str | None = None
+    chunks: list[CompanionChunkSpanOut] = Field(default_factory=list)

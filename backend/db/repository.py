@@ -725,15 +725,19 @@ class WorkspaceRepository:
         job_id: UUID,
         workspace_id: UUID,
         *,
-        video_segments_count: int,
+        video_segments_count: int = 0,
         visual_frames_count: int = 0,
+        companion_chunks_count: int = 0,
+        cross_links_count: int = 0,
+        drift_events_count: int = 0,
         peak_worker_count: int,
         wall_clock_ms: int,
         cumulative_compute_ms: int,
         estimated_cost_usd: float,
         completed_at: datetime,
+        preserve_workspace_ready: bool = False,
     ) -> None:
-        """Mark job and workspace READY with final timing, speedup, and cost metrics."""
+        """Mark job (and workspace unless preserve_workspace_ready) READY with final metrics."""
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor() as cur:
@@ -743,8 +747,15 @@ class WorkspaceRepository:
                         SET status = 'READY',
                             progress_pct = 100,
                             current_stage_detail = 'Ready',
-                            video_segments_count = %s,
-                            visual_frames_count = %s,
+                            video_segments_count = CASE
+                                WHEN %s THEN video_segments_count ELSE %s
+                            END,
+                            visual_frames_count = CASE
+                                WHEN %s THEN visual_frames_count ELSE %s
+                            END,
+                            companion_chunks_count = %s,
+                            cross_links_count = %s,
+                            drift_events_count = %s,
                             peak_worker_count = %s,
                             wall_clock_ms = %s,
                             cumulative_compute_ms = %s,
@@ -754,8 +765,13 @@ class WorkspaceRepository:
                         WHERE id = %s;
                         """,
                         (
+                            preserve_workspace_ready,
                             int(video_segments_count),
+                            preserve_workspace_ready,
                             int(visual_frames_count),
+                            int(companion_chunks_count),
+                            int(cross_links_count),
+                            int(drift_events_count),
                             max(1, int(peak_worker_count)),
                             max(0, int(wall_clock_ms)),
                             max(0, int(cumulative_compute_ms)),
@@ -764,14 +780,533 @@ class WorkspaceRepository:
                             job_id,
                         ),
                     )
+                    if not preserve_workspace_ready:
+                        await cur.execute(
+                            """
+                            UPDATE workspaces
+                            SET status = 'READY', updated_at = NOW()
+                            WHERE id = %s;
+                            """,
+                            (workspace_id,),
+                        )
+
+    async def create_attach_companion_job(
+        self,
+        slug: str,
+        *,
+        source_type: str,
+        title: str,
+        source_url: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], UUID] | None:
+        """Create a QUEUED companion_sources row + ATTACH_COMPANION ingestion job."""
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT id, slug, status FROM workspaces WHERE slug = %s;",
+                        (slug,),
+                    )
+                    ws = await cur.fetchone()
+                    if ws is None:
+                        return None
+                    ws_id: UUID = ws["id"]
+
                     await cur.execute(
                         """
-                        UPDATE workspaces
-                        SET status = 'READY', updated_at = NOW()
+                        INSERT INTO companion_sources (
+                            workspace_id, source_type, title, source_url, status
+                        )
+                        VALUES (%s, %s, %s, %s, 'QUEUED')
+                        RETURNING
+                            id, source_type, title, source_url,
+                            metadata, status, created_at;
+                        """,
+                        (ws_id, source_type, title, source_url),
+                    )
+                    comp = await cur.fetchone()
+                    if comp is None:
+                        raise RuntimeError("Failed to insert companion_sources row.")
+
+                    await cur.execute(
+                        """
+                        INSERT INTO ingestion_jobs (
+                            workspace_id, job_kind, status,
+                            progress_pct, current_stage_detail
+                        )
+                        VALUES (
+                            %s, 'ATTACH_COMPANION', 'QUEUED', 0,
+                            'Queued companion ingestion'
+                        )
+                        RETURNING id;
+                        """,
+                        (ws_id,),
+                    )
+                    job = await cur.fetchone()
+                    if job is None:
+                        raise RuntimeError("Failed to insert ATTACH_COMPANION job row.")
+
+        return dict(ws), dict(comp), job["id"]
+
+    async def list_companion_sources(self, workspace_id: UUID) -> list[dict[str, Any]]:
+        """List all companion sources attached to a workspace."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, workspace_id, source_type, title, source_url,
+                           metadata, status, created_at
+                    FROM companion_sources
+                    WHERE workspace_id = %s
+                    ORDER BY created_at ASC;
+                    """,
+                    (workspace_id,),
+                )
+                rows = await cur.fetchall()
+        return [dict(row) for row in rows]
+
+    async def get_companion_source(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+    ) -> dict[str, Any] | None:
+        """Fetch a single companion_sources row scoped to workspace_id."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, workspace_id, source_type, title, source_url,
+                           metadata, status, created_at
+                    FROM companion_sources
+                    WHERE workspace_id = %s AND id = %s;
+                    """,
+                    (workspace_id, source_id),
+                )
+                row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def update_companion_source_status(
+        self,
+        source_id: UUID,
+        *,
+        status: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Update status and optionally merge metadata JSON on companion_sources."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                if metadata is not None:
+                    await cur.execute(
+                        """
+                        UPDATE companion_sources
+                        SET status = %s,
+                            metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb
                         WHERE id = %s;
+                        """,
+                        (status, Jsonb(metadata), source_id),
+                    )
+                else:
+                    await cur.execute(
+                        "UPDATE companion_sources SET status = %s WHERE id = %s;",
+                        (status, source_id),
+                    )
+            await conn.commit()
+
+    async def load_video_features_for_linking(
+        self,
+        workspace_id: UUID,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Load video_segments and visual_frames (with text embeddings) for linking and drift."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, segment_index, start_sec, end_sec, text,
+                           embedding::text AS embedding
+                    FROM video_segments
+                    WHERE workspace_id = %s
+                    ORDER BY start_sec ASC;
+                    """,
+                    (workspace_id,),
+                )
+                segs = [dict(r) for r in await cur.fetchall()]
+
+                await cur.execute(
+                    """
+                    SELECT id, timestamp_sec, frame_type, caption, ocr_text,
+                           detected_symbols, detected_files,
+                           text_embedding::text AS text_embedding
+                    FROM visual_frames
+                    WHERE workspace_id = %s
+                    ORDER BY timestamp_sec ASC;
+                    """,
+                    (workspace_id,),
+                )
+                frames = [dict(r) for r in await cur.fetchall()]
+        return segs, frames
+
+    async def save_companion_chunks(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+        chunks: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Atomically replace companion_chunks for a source via bulk Postgres COPY."""
+        inserted: list[dict[str, Any]] = []
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "DELETE FROM companion_chunks WHERE source_id = %s;",
+                        (source_id,),
+                    )
+                    if chunks:
+                        async with cur.copy(
+                            """
+                            COPY companion_chunks (
+                                id, workspace_id, source_id, source_type, locator,
+                                title_or_symbol, chunk_type, start_pos, end_pos,
+                                content, preview_image_url, metadata, embedding
+                            ) FROM STDIN
+                            """
+                        ) as copy:
+                            for ch in chunks:
+                                cid = ch.get("id") or uuid4()
+                                meta = dict(ch.get("metadata") or {})
+                                row = {
+                                    "id": cid,
+                                    "workspace_id": workspace_id,
+                                    "source_id": source_id,
+                                    "source_type": str(ch["source_type"]),
+                                    "locator": str(ch["locator"]),
+                                    "title_or_symbol": ch.get("title_or_symbol"),
+                                    "chunk_type": str(ch["chunk_type"]),
+                                    "start_pos": int(ch["start_pos"]),
+                                    "end_pos": int(ch["end_pos"]),
+                                    "content": str(ch["content"]),
+                                    "preview_image_url": ch.get("preview_image_url"),
+                                    "metadata": meta,
+                                    "embedding": str(ch["embedding_literal"]),
+                                }
+                                inserted.append(row)
+                                await copy.write_row(
+                                    (
+                                        cid,
+                                        workspace_id,
+                                        source_id,
+                                        row["source_type"],
+                                        row["locator"],
+                                        row["title_or_symbol"],
+                                        row["chunk_type"],
+                                        row["start_pos"],
+                                        row["end_pos"],
+                                        row["content"],
+                                        row["preview_image_url"],
+                                        Jsonb(meta),
+                                        row["embedding"],
+                                    )
+                                )
+        return inserted
+
+    async def load_companion_chunks_for_linking(
+        self,
+        workspace_id: UUID,
+        *,
+        source_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load companion_chunks (with embedding text) for cross-modal linking."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                if source_type is not None:
+                    await cur.execute(
+                        """
+                        SELECT id, workspace_id, source_id, source_type, locator,
+                               title_or_symbol, chunk_type, start_pos, end_pos,
+                               content, preview_image_url, metadata,
+                               embedding::text AS embedding
+                        FROM companion_chunks
+                        WHERE workspace_id = %s AND source_type = %s
+                        ORDER BY locator ASC, start_pos ASC;
+                        """,
+                        (workspace_id, source_type),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT id, workspace_id, source_id, source_type, locator,
+                               title_or_symbol, chunk_type, start_pos, end_pos,
+                               content, preview_image_url, metadata,
+                               embedding::text AS embedding
+                        FROM companion_chunks
+                        WHERE workspace_id = %s
+                        ORDER BY source_type ASC, locator ASC, start_pos ASC;
                         """,
                         (workspace_id,),
                     )
+                rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def save_cross_modal_links(
+        self,
+        workspace_id: UUID,
+        source_type: str,
+        links: list[dict[str, Any]],
+        heatmap_updates: dict[str, str],
+    ) -> int:
+        """Replace cross_modal_links for (workspace_id, source_type) and update heatmap colors."""
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        DELETE FROM cross_modal_links
+                        WHERE workspace_id = %s AND source_type = %s;
+                        """,
+                        (workspace_id, source_type),
+                    )
+                    if links:
+                        async with cur.copy(
+                            """
+                            COPY cross_modal_links (
+                                id, workspace_id, video_segment_id, visual_frame_id,
+                                companion_chunk_id, source_type, start_sec, end_sec,
+                                score, match_type, matched_terms, is_primary_follow_along
+                            ) FROM STDIN
+                            """
+                        ) as copy:
+                            for link in links:
+                                await copy.write_row(
+                                    (
+                                        uuid4(),
+                                        workspace_id,
+                                        link.get("video_segment_id"),
+                                        link.get("visual_frame_id"),
+                                        link["companion_chunk_id"],
+                                        str(link["source_type"]),
+                                        float(link["start_sec"]),
+                                        float(link["end_sec"]),
+                                        float(link["score"]),
+                                        str(link["match_type"]),
+                                        list(link.get("matched_terms") or []),
+                                        bool(link.get("is_primary_follow_along", False)),
+                                    )
+                                )
+                    if heatmap_updates:
+                        await cur.execute(
+                            """
+                            UPDATE workspaces
+                            SET heatmap_color_map =
+                                COALESCE(heatmap_color_map, '{}'::jsonb) || %s::jsonb,
+                                updated_at = NOW()
+                            WHERE id = %s;
+                            """,
+                            (Jsonb(heatmap_updates), workspace_id),
+                        )
+        return len(links)
+
+    async def save_code_drift_events(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+        events: list[dict[str, Any]],
+    ) -> int:
+        """Replace code_drift_events for a GitHub companion source."""
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "DELETE FROM code_drift_events WHERE source_id = %s;",
+                        (source_id,),
+                    )
+                    for ev in events:
+                        await cur.execute(
+                            """
+                            INSERT INTO code_drift_events (
+                                workspace_id, source_id, timestamp_sec, source_channel,
+                                video_symbol, video_file_hint, drift_status,
+                                current_chunk_id, commit_sha, commit_date, explanation
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                            """,
+                            (
+                                workspace_id,
+                                source_id,
+                                float(ev["timestamp_sec"]),
+                                str(ev["source_channel"]),
+                                str(ev["video_symbol"]),
+                                ev.get("video_file_hint"),
+                                str(ev["drift_status"]),
+                                ev.get("current_chunk_id"),
+                                ev.get("commit_sha"),
+                                ev.get("commit_date"),
+                                str(ev["explanation"]),
+                            ),
+                        )
+        return len(events)
+
+    async def list_workspace_drift(
+        self,
+        slug: str,
+        *,
+        drift_status: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """List code_drift_events enriched with current AST chunk metadata."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT id FROM workspaces WHERE slug = %s;", (slug,))
+                ws = await cur.fetchone()
+                if ws is None:
+                    return None
+                ws_id: UUID = ws["id"]
+
+                if drift_status is not None:
+                    await cur.execute(
+                        """
+                        SELECT
+                            e.id, e.source_id, e.timestamp_sec, e.source_channel,
+                            e.video_symbol, e.video_file_hint, e.drift_status,
+                            e.current_chunk_id, e.commit_sha, e.commit_date, e.explanation,
+                            c.locator AS current_locator,
+                            c.title_or_symbol AS current_symbol,
+                            c.start_pos AS current_start_pos,
+                            c.end_pos AS current_end_pos
+                        FROM code_drift_events e
+                        LEFT JOIN companion_chunks c ON c.id = e.current_chunk_id
+                        WHERE e.workspace_id = %s AND e.drift_status = %s
+                        ORDER BY e.timestamp_sec ASC;
+                        """,
+                        (ws_id, drift_status),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT
+                            e.id, e.source_id, e.timestamp_sec, e.source_channel,
+                            e.video_symbol, e.video_file_hint, e.drift_status,
+                            e.current_chunk_id, e.commit_sha, e.commit_date, e.explanation,
+                            c.locator AS current_locator,
+                            c.title_or_symbol AS current_symbol,
+                            c.start_pos AS current_start_pos,
+                            c.end_pos AS current_end_pos
+                        FROM code_drift_events e
+                        LEFT JOIN companion_chunks c ON c.id = e.current_chunk_id
+                        WHERE e.workspace_id = %s
+                        ORDER BY e.timestamp_sec ASC;
+                        """,
+                        (ws_id,),
+                    )
+                rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_workspace_timeline(self, slug: str) -> dict[str, Any] | None:
+        """Fetch unified timeline payload: chapters, keyframes, follow-along, heatmap, drift."""
+        ws = await self.get_workspace_by_slug(slug)
+        if ws is None:
+            return None
+        ws_id: UUID = ws["id"]
+        keyframes = await self.list_visual_frames(slug) or []
+        drift_events = await self.list_workspace_drift(slug) or []
+
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT
+                        l.id AS link_id,
+                        c.source_id,
+                        l.source_type,
+                        l.companion_chunk_id,
+                        c.locator,
+                        c.title_or_symbol,
+                        c.chunk_type,
+                        c.start_pos,
+                        c.end_pos,
+                        c.preview_image_url,
+                        l.start_sec,
+                        l.end_sec,
+                        l.score,
+                        l.match_type,
+                        l.matched_terms
+                    FROM cross_modal_links l
+                    JOIN companion_chunks c ON c.id = l.companion_chunk_id
+                    WHERE l.workspace_id = %s AND l.is_primary_follow_along = TRUE
+                    ORDER BY l.source_type ASC, l.start_sec ASC;
+                    """,
+                    (ws_id,),
+                )
+                follow_along = [dict(r) for r in await cur.fetchall()]
+
+        comp_types = {str(c["source_type"]) for c in ws["companions"]}
+        if "pdf" in comp_types and "github" in comp_types:
+            mode = "video_both"
+        elif "pdf" in comp_types:
+            mode = "video_pdf"
+        elif "github" in comp_types:
+            mode = "video_github"
+        else:
+            mode = "video_only"
+
+        return {
+            "workspace_slug": ws["slug"],
+            "title": ws["title"],
+            "status": ws["status"],
+            "operating_mode": mode,
+            "video_source_type": ws["video_source_type"],
+            "video_url": ws["video_url"],
+            "video_duration_sec": ws["video_duration_sec"],
+            "heatmap_color_map": ws["heatmap_color_map"],
+            "companions": ws["companions"],
+            "chapters": ws["chapters"],
+            "keyframes": keyframes,
+            "follow_along": follow_along,
+            "drift_events": drift_events,
+        }
+
+    async def get_companion_item(
+        self,
+        slug: str,
+        source_id: UUID,
+        locator: str,
+    ) -> dict[str, Any] | None:
+        """Fetch all chunk metadata for a companion file path or PDF page locator."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT cs.id, cs.workspace_id, cs.source_type, cs.title,
+                           cs.source_url, cs.metadata
+                    FROM companion_sources cs
+                    JOIN workspaces w ON w.id = cs.workspace_id
+                    WHERE w.slug = %s AND cs.id = %s;
+                    """,
+                    (slug, source_id),
+                )
+                source = await cur.fetchone()
+                if source is None:
+                    return None
+
+                await cur.execute(
+                    """
+                    SELECT id, locator, title_or_symbol, chunk_type, start_pos, end_pos,
+                           content, preview_image_url, metadata
+                    FROM companion_chunks
+                    WHERE source_id = %s AND locator = %s
+                    ORDER BY start_pos ASC;
+                    """,
+                    (source_id, locator),
+                )
+                chunks = [dict(r) for r in await cur.fetchall()]
+        if not chunks:
+            return None
+        return {
+            "workspace_slug": slug,
+            "workspace_id": source["workspace_id"],
+            "source_id": source["id"],
+            "source_type": source["source_type"],
+            "title": source["title"],
+            "source_metadata": dict(source["metadata"] or {}),
+            "locator": locator,
+            "chunks": chunks,
+        }
 
     async def finalize_job_failed(
         self,

@@ -39,7 +39,7 @@ api_image = (
 
 orchestrator_image = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("ffmpeg")
+    .apt_install("ffmpeg", "git")
     .pip_install(
         "psycopg[binary,pool]>=3.2.0,<4.0.0",
         "pydantic>=2.9.0,<3.0.0",
@@ -52,6 +52,14 @@ orchestrator_image = (
         "imageio-ffmpeg>=0.5.1",
         "Pillow>=10.4.0",
         "ImageHash>=4.3.1",
+        "pymupdf>=1.24.0",
+        "tree-sitter>=0.23.0",
+        "tree-sitter-python>=0.23.0",
+        "tree-sitter-javascript>=0.23.0",
+        "tree-sitter-typescript>=0.23.0",
+        "tree-sitter-java>=0.23.0",
+        "tree-sitter-go>=0.23.0",
+        "tree-sitter-rust>=0.23.0",
     )
     .add_local_python_source("backend")
 )
@@ -567,6 +575,70 @@ async def ingest_workspace_job(workspace_id_str: str, job_id_str: str) -> dict[s
 
 
 @app.function(
+    image=orchestrator_image,
+    cpu=2.0,
+    memory=2048,
+    min_containers=0,
+    timeout=600,
+    secrets=_SECRETS,
+)
+async def attach_companion_job(
+    workspace_id_str: str,
+    job_id_str: str,
+    source_id_str: str,
+) -> dict[str, Any]:
+    """Attach & align a PDF or GitHub companion without re-running Whisper or VLM."""
+    from backend.config import get_settings
+    from backend.db.pool import DatabasePoolManager
+    from backend.db.repository import WorkspaceRepository
+    from backend.pipeline.orchestrator import run_attach_companion_ingestion
+    from backend.pipeline.tracer import JobTracer
+    from backend.storage.s3 import S3ObjectStorage
+
+    settings = get_settings()
+    pool = DatabasePoolManager()
+    await pool.open(settings.database_url)
+    repository = WorkspaceRepository(pool)
+    storage = S3ObjectStorage(settings)
+
+    async def _modal_embed(
+        texts: Sequence[str],
+        tracer: JobTracer,
+        cfg: Any,
+    ) -> list[list[float]]:
+        batch_size = 64
+        batches = [list(texts[i : i + batch_size]) for i in range(0, len(texts), batch_size)]
+        payloads = [
+            {
+                "batch_index": idx,
+                "texts": batch,
+                "model_name": cfg.bge_model_name,
+                "job_id": str(tracer.job_id),
+                "workspace_id": str(tracer.workspace_id),
+                "job_started_at": tracer.job_started_at.astimezone(UTC).isoformat(),
+            }
+            for idx, batch in enumerate(batches)
+        ]
+        vectors: list[list[float]] = []
+        async for batch_vecs in embed_batch_gpu.map.aio(payloads):
+            vectors.extend(batch_vecs)
+        return vectors
+
+    try:
+        return await run_attach_companion_ingestion(
+            repository=repository,
+            settings=settings,
+            storage=storage,
+            workspace_id=UUID(workspace_id_str),
+            job_id=UUID(job_id_str),
+            source_id=UUID(source_id_str),
+            embed_texts_fn=_modal_embed,
+        )
+    finally:
+        await pool.close()
+
+
+@app.function(
     image=api_image,
     scaledown_window=60,
     secrets=_SECRETS,
@@ -579,4 +651,10 @@ def fastapi_app() -> object:
     async def _spawn_modal_job(workspace_id: UUID, job_id: UUID) -> None:
         await ingest_workspace_job.spawn.aio(str(workspace_id), str(job_id))
 
-    return create_app(job_dispatcher=_spawn_modal_job)
+    async def _spawn_companion_job(workspace_id: UUID, job_id: UUID, source_id: UUID) -> None:
+        await attach_companion_job.spawn.aio(str(workspace_id), str(job_id), str(source_id))
+
+    return create_app(
+        job_dispatcher=_spawn_modal_job,
+        companion_dispatcher=_spawn_companion_job,
+    )

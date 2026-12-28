@@ -9,13 +9,16 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend import __version__
-from backend.api.deps import AppRuntimeState, JobDispatcher
+from backend.api.deps import AppRuntimeState, CompanionDispatcher, JobDispatcher
 from backend.api.routes import health, jobs, uploads, workspaces
 from backend.config import Settings, get_settings
 from backend.db.pool import DatabasePoolManager, ensure_windows_selector_event_loop
 from backend.db.repository import WorkspaceRepository
-from backend.pipeline.orchestrator import build_default_dispatcher
-from backend.storage.r2 import R2Presigner
+from backend.pipeline.orchestrator import (
+    build_default_companion_dispatcher,
+    build_default_dispatcher,
+)
+from backend.storage.s3 import S3ObjectStorage
 
 ensure_windows_selector_event_loop()
 
@@ -24,15 +27,21 @@ def create_app(
     settings: Settings | None = None,
     *,
     repository: WorkspaceRepository | None = None,
-    presigner: R2Presigner | None = None,
+    presigner: S3ObjectStorage | None = None,
     job_dispatcher: JobDispatcher | None = None,
+    companion_dispatcher: CompanionDispatcher | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
     pool_manager = DatabasePoolManager()
     resolved_repo = repository or WorkspaceRepository(pool_manager)
-    resolved_presigner = presigner or R2Presigner(resolved_settings)
+    resolved_presigner = presigner or S3ObjectStorage(resolved_settings)
     resolved_dispatcher = job_dispatcher or build_default_dispatcher(
+        resolved_repo,
+        resolved_settings,
+        resolved_presigner,
+    )
+    resolved_companion_dispatcher = companion_dispatcher or build_default_companion_dispatcher(
         resolved_repo,
         resolved_settings,
         resolved_presigner,
@@ -59,6 +68,7 @@ def create_app(
         repository=resolved_repo,
         presigner=resolved_presigner,
         dispatch_job=resolved_dispatcher,
+        dispatch_companion=resolved_companion_dispatcher,
     )
 
     application.add_middleware(
