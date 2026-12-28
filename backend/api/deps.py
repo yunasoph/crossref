@@ -10,6 +10,8 @@ from fastapi import HTTPException, Request, status
 
 from backend.config import Settings
 from backend.db.repository import WorkspaceRepository
+from backend.retrieval.encoders import QueryEncoderProtocol
+from backend.retrieval.reranker import RerankerProtocol
 from backend.storage.s3 import S3ObjectStorage
 
 JobDispatcher = Callable[[UUID, UUID], Awaitable[None]]
@@ -25,6 +27,8 @@ class AppRuntimeState:
     presigner: S3ObjectStorage
     dispatch_job: JobDispatcher
     dispatch_companion: CompanionDispatcher
+    query_encoder: QueryEncoderProtocol
+    reranker: RerankerProtocol
     first_health_check_pending: bool = True
 
     def consume_cold_start_flag(self) -> bool:
@@ -58,6 +62,14 @@ def get_job_dispatcher(request: Request) -> JobDispatcher:
 
 def get_companion_dispatcher(request: Request) -> CompanionDispatcher:
     return get_runtime_state(request).dispatch_companion
+
+
+def get_query_encoder(request: Request) -> QueryEncoderProtocol:
+    return get_runtime_state(request).query_encoder
+
+
+def get_reranker(request: Request) -> RerankerProtocol:
+    return get_runtime_state(request).reranker
 
 
 def require_db_configured(request: Request) -> None:

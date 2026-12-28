@@ -1308,6 +1308,386 @@ class WorkspaceRepository:
             "chunks": chunks,
         }
 
+    # --- Phase 5: Parallel Multi-Modal Search Queries ---
+
+    @staticmethod
+    def _lexical_terms(query_text: str) -> list[str]:
+        tokens = re.findall(r"[A-Za-z0-9_]{2,}", query_text.lower())
+        return list(dict.fromkeys(tokens))[:12]
+
+    async def search_video_segments_dense(
+        self,
+        workspace_id: UUID,
+        vector_literal: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """HNSW cosine similarity search over spoken video_segments."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT
+                        s.id,
+                        s.segment_index,
+                        s.start_sec,
+                        s.end_sec,
+                        s.text,
+                        ch.title AS chapter_title,
+                        GREATEST(0.0, 1.0 - (s.embedding <=> %s::vector))::float AS score
+                    FROM video_segments s
+                    LEFT JOIN video_chapters ch ON ch.id = s.chapter_id
+                    WHERE s.workspace_id = %s
+                    ORDER BY s.embedding <=> %s::vector ASC
+                    LIMIT %s;
+                    """,
+                    (vector_literal, workspace_id, vector_literal, int(limit)),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def search_video_segments_lexical(
+        self,
+        workspace_id: UUID,
+        query_text: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """GIN full-text (with ILIKE fallback for numeric/code tokens) over video_segments."""
+        terms = self._lexical_terms(query_text)
+        if not terms:
+            return []
+        patterns = [f"%{t}%" for t in terms]
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    WITH q AS (
+                        SELECT CASE
+                            WHEN cardinality(tsvector_to_array(to_tsvector('english', %s))) > 0
+                            THEN to_tsquery(
+                                'english',
+                                array_to_string(
+                                    tsvector_to_array(to_tsvector('english', %s)),
+                                    ' | '
+                                )
+                            )
+                            ELSE NULL::tsquery
+                        END AS tsq
+                    )
+                    SELECT
+                        s.id,
+                        s.segment_index,
+                        s.start_sec,
+                        s.end_sec,
+                        s.text,
+                        ch.title AS chapter_title,
+                        (
+                            CASE WHEN q.tsq IS NOT NULL AND s.fts @@ q.tsq
+                                THEN ts_rank_cd(s.fts, q.tsq, 32)
+                                ELSE 0.05
+                            END
+                        )::float AS score
+                    FROM video_segments s
+                    CROSS JOIN q
+                    LEFT JOIN video_chapters ch ON ch.id = s.chapter_id
+                    WHERE s.workspace_id = %s
+                      AND (
+                          (q.tsq IS NOT NULL AND s.fts @@ q.tsq)
+                          OR s.text ILIKE ANY(%s)
+                      )
+                    ORDER BY score DESC, s.start_sec ASC
+                    LIMIT %s;
+                    """,
+                    (query_text, query_text, workspace_id, patterns, int(limit)),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def search_visual_frames_dense(
+        self,
+        workspace_id: UUID,
+        vector_literal: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """HNSW cosine similarity search over visual_frames text_embedding (caption + OCR)."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT
+                        id, timestamp_sec, frame_url, frame_type, caption,
+                        ocr_text, detected_symbols, detected_files,
+                        GREATEST(0.0, 1.0 - (text_embedding <=> %s::vector))::float AS score
+                    FROM visual_frames
+                    WHERE workspace_id = %s
+                    ORDER BY text_embedding <=> %s::vector ASC
+                    LIMIT %s;
+                    """,
+                    (vector_literal, workspace_id, vector_literal, int(limit)),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def search_visual_frames_siglip(
+        self,
+        workspace_id: UUID,
+        vector_literal: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """HNSW cosine similarity search over raw SigLIP visual_embedding (non-speaker frames)."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT
+                        id, timestamp_sec, frame_url, frame_type, caption,
+                        ocr_text, detected_symbols, detected_files,
+                        GREATEST(0.0, 1.0 - (visual_embedding <=> %s::vector))::float AS score
+                    FROM visual_frames
+                    WHERE workspace_id = %s AND visual_embedding IS NOT NULL
+                    ORDER BY visual_embedding <=> %s::vector ASC
+                    LIMIT %s;
+                    """,
+                    (vector_literal, workspace_id, vector_literal, int(limit)),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def search_visual_frames_lexical(
+        self,
+        workspace_id: UUID,
+        query_text: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """GIN full-text + symbol/file ILIKE search over visual_frames."""
+        terms = self._lexical_terms(query_text)
+        if not terms:
+            return []
+        patterns = [f"%{t}%" for t in terms]
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    WITH q AS (
+                        SELECT CASE
+                            WHEN cardinality(tsvector_to_array(to_tsvector('english', %s))) > 0
+                            THEN to_tsquery(
+                                'english',
+                                array_to_string(
+                                    tsvector_to_array(to_tsvector('english', %s)),
+                                    ' | '
+                                )
+                            )
+                            ELSE NULL::tsquery
+                        END AS tsq
+                    )
+                    SELECT
+                        f.id, f.timestamp_sec, f.frame_url, f.frame_type, f.caption,
+                        f.ocr_text, f.detected_symbols, f.detected_files,
+                        (
+                            CASE WHEN q.tsq IS NOT NULL AND f.fts @@ q.tsq
+                                THEN ts_rank_cd(f.fts, q.tsq, 32)
+                                ELSE 0.05
+                            END
+                        )::float AS score
+                    FROM visual_frames f
+                    CROSS JOIN q
+                    WHERE f.workspace_id = %s
+                      AND (
+                          (q.tsq IS NOT NULL AND f.fts @@ q.tsq)
+                          OR f.ocr_text ILIKE ANY(%s)
+                          OR f.caption ILIKE ANY(%s)
+                          OR array_to_string(f.detected_symbols, ' ') ILIKE ANY(%s)
+                      )
+                    ORDER BY score DESC, f.timestamp_sec ASC
+                    LIMIT %s;
+                    """,
+                    (
+                        query_text,
+                        query_text,
+                        workspace_id,
+                        patterns,
+                        patterns,
+                        patterns,
+                        int(limit),
+                    ),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def search_companion_chunks_dense(
+        self,
+        workspace_id: UUID,
+        vector_literal: str,
+        *,
+        source_type: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """HNSW cosine similarity search over companion_chunks (PDF and/or GitHub)."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                if source_type is not None:
+                    await cur.execute(
+                        """
+                        SELECT
+                            id, source_id, source_type, locator, title_or_symbol,
+                            chunk_type, start_pos, end_pos, content, preview_image_url,
+                            metadata,
+                            GREATEST(0.0, 1.0 - (embedding <=> %s::vector))::float AS score
+                        FROM companion_chunks
+                        WHERE workspace_id = %s AND source_type = %s
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT %s;
+                        """,
+                        (vector_literal, workspace_id, source_type, vector_literal, int(limit)),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        SELECT
+                            id, source_id, source_type, locator, title_or_symbol,
+                            chunk_type, start_pos, end_pos, content, preview_image_url,
+                            metadata,
+                            GREATEST(0.0, 1.0 - (embedding <=> %s::vector))::float AS score
+                        FROM companion_chunks
+                        WHERE workspace_id = %s
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT %s;
+                        """,
+                        (vector_literal, workspace_id, vector_literal, int(limit)),
+                    )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def search_companion_chunks_lexical(
+        self,
+        workspace_id: UUID,
+        query_text: str,
+        *,
+        source_type: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """GIN full-text + exact symbol boost search over companion_chunks."""
+        terms = self._lexical_terms(query_text)
+        if not terms:
+            return []
+        patterns = [f"%{t}%" for t in terms]
+        query_clean = query_text.strip().lower()
+        source_clause = "AND c.source_type = %s" if source_type is not None else ""
+        params: list[Any] = [query_text, query_text, query_clean, workspace_id]
+        if source_type is not None:
+            params.append(source_type)
+        params.extend([patterns, patterns, patterns, int(limit)])
+
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"""
+                    WITH q AS (
+                        SELECT CASE
+                            WHEN cardinality(tsvector_to_array(to_tsvector('english', %s))) > 0
+                            THEN to_tsquery(
+                                'english',
+                                array_to_string(
+                                    tsvector_to_array(to_tsvector('english', %s)),
+                                    ' | '
+                                )
+                            )
+                            ELSE NULL::tsquery
+                        END AS tsq
+                    )
+                    SELECT
+                        c.id, c.source_id, c.source_type, c.locator, c.title_or_symbol,
+                        c.chunk_type, c.start_pos, c.end_pos, c.content, c.preview_image_url,
+                        c.metadata,
+                        (
+                            CASE WHEN q.tsq IS NOT NULL AND c.fts @@ q.tsq
+                                THEN ts_rank_cd(c.fts, q.tsq, 32)
+                                ELSE 0.05
+                            END
+                            + CASE
+                                WHEN LOWER(COALESCE(c.title_or_symbol, '')) = %s THEN 1.5
+                                WHEN LOWER(COALESCE(c.metadata->>'symbol_short', ''))
+                                     = LOWER(%s) THEN 1.25
+                                ELSE 0.0
+                            END
+                        )::float AS score
+                    FROM companion_chunks c
+                    CROSS JOIN q
+                    WHERE c.workspace_id = %s
+                      {source_clause}
+                      AND (
+                          (q.tsq IS NOT NULL AND c.fts @@ q.tsq)
+                          OR c.title_or_symbol ILIKE ANY(%s)
+                          OR c.locator ILIKE ANY(%s)
+                          OR c.content ILIKE ANY(%s)
+                      )
+                    ORDER BY score DESC, c.locator ASC, c.start_pos ASC
+                    LIMIT %s;
+                    """,
+                    (
+                        params[0],
+                        params[1],
+                        params[2],
+                        query_clean,
+                        *params[3:],
+                    ),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def fetch_links_for_search_hits(
+        self,
+        workspace_id: UUID,
+        *,
+        segment_ids: list[UUID],
+        chunk_ids: list[UUID],
+    ) -> tuple[dict[UUID, list[dict[str, Any]]], dict[UUID, float]]:
+        """Batch-fetch linked companions for video hits and earliest video timestamp for chunks."""
+        seg_links: dict[UUID, list[dict[str, Any]]] = {}
+        chunk_video_sec: dict[UUID, float] = {}
+        if not segment_ids and not chunk_ids:
+            return seg_links, chunk_video_sec
+
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                if segment_ids:
+                    await cur.execute(
+                        """
+                        SELECT
+                            l.video_segment_id,
+                            l.companion_chunk_id,
+                            c.source_id,
+                            l.source_type,
+                            c.locator,
+                            c.title_or_symbol,
+                            c.start_pos,
+                            c.end_pos,
+                            l.score,
+                            l.matched_terms
+                        FROM cross_modal_links l
+                        JOIN companion_chunks c ON c.id = l.companion_chunk_id
+                        WHERE l.workspace_id = %s
+                          AND l.video_segment_id = ANY(%s)
+                        ORDER BY l.is_primary_follow_along DESC, l.score DESC;
+                        """,
+                        (workspace_id, segment_ids),
+                    )
+                    for row in await cur.fetchall():
+                        sid = row["video_segment_id"]
+                        if sid is not None:
+                            seg_links.setdefault(sid, []).append(dict(row))
+
+                if chunk_ids:
+                    await cur.execute(
+                        """
+                        SELECT
+                            companion_chunk_id,
+                            MIN(start_sec) AS earliest_sec
+                        FROM cross_modal_links
+                        WHERE workspace_id = %s
+                          AND companion_chunk_id = ANY(%s)
+                        GROUP BY companion_chunk_id;
+                        """,
+                        (workspace_id, chunk_ids),
+                    )
+                    for row in await cur.fetchall():
+                        chunk_video_sec[row["companion_chunk_id"]] = float(row["earliest_sec"])
+
+        return seg_links, chunk_video_sec
+
     async def finalize_job_failed(
         self,
         job_id: UUID,

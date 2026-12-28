@@ -18,6 +18,8 @@ from backend.pipeline.orchestrator import (
     build_default_companion_dispatcher,
     build_default_dispatcher,
 )
+from backend.retrieval.encoders import OnnxQueryEncoderService, QueryEncoderProtocol
+from backend.retrieval.reranker import OnnxCrossEncoderReranker, RerankerProtocol
 from backend.storage.s3 import S3ObjectStorage
 
 ensure_windows_selector_event_loop()
@@ -30,6 +32,8 @@ def create_app(
     presigner: S3ObjectStorage | None = None,
     job_dispatcher: JobDispatcher | None = None,
     companion_dispatcher: CompanionDispatcher | None = None,
+    query_encoder: QueryEncoderProtocol | None = None,
+    reranker: RerankerProtocol | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -45,6 +49,16 @@ def create_app(
         resolved_repo,
         resolved_settings,
         resolved_presigner,
+    )
+    resolved_encoder: QueryEncoderProtocol = query_encoder or OnnxQueryEncoderService(
+        bge_model_name=resolved_settings.bge_model_name,
+        siglip_onnx_model_name=resolved_settings.siglip_onnx_model_name,
+        cache_maxsize=resolved_settings.query_cache_maxsize,
+        hf_token=resolved_settings.hf_token,
+    )
+    resolved_reranker: RerankerProtocol = reranker or OnnxCrossEncoderReranker(
+        model_name=resolved_settings.reranker_onnx_model_name,
+        hf_token=resolved_settings.hf_token,
     )
 
     @asynccontextmanager
@@ -69,6 +83,8 @@ def create_app(
         presigner=resolved_presigner,
         dispatch_job=resolved_dispatcher,
         dispatch_companion=resolved_companion_dispatcher,
+        query_encoder=resolved_encoder,
+        reranker=resolved_reranker,
     )
 
     application.add_middleware(
