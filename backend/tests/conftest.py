@@ -27,7 +27,11 @@ class FakeWorkspaceRepository:
         self._segments: dict[UUID, list[dict[str, Any]]] = {}
         self._chapters: dict[UUID, list[dict[str, Any]]] = {}
         self._frames: dict[UUID, list[dict[str, Any]]] = {}
+        self._companion_chunks: dict[UUID, list[dict[str, Any]]] = {}
+        self._cross_links: dict[tuple[UUID, str], list[dict[str, Any]]] = {}
+        self._drift_events: dict[UUID, list[dict[str, Any]]] = {}
         self.dispatched_jobs: list[tuple[UUID, UUID]] = []
+        self.dispatched_companions: list[tuple[UUID, UUID, UUID]] = []
 
     async def ping_db(self) -> tuple[bool, bool, float | None]:
         if not self.db_healthy:
@@ -326,30 +330,378 @@ class FakeWorkspaceRepository:
         job_id: UUID,
         workspace_id: UUID,
         *,
-        video_segments_count: int,
+        video_segments_count: int = 0,
         visual_frames_count: int = 0,
+        companion_chunks_count: int = 0,
+        cross_links_count: int = 0,
+        drift_events_count: int = 0,
         peak_worker_count: int,
         wall_clock_ms: int,
         cumulative_compute_ms: int,
         estimated_cost_usd: float,
         completed_at: datetime,
+        preserve_workspace_ready: bool = False,
     ) -> None:
         job = self._jobs[job_id]
         job["status"] = "READY"
         job["progress_pct"] = 100
         job["current_stage_detail"] = "Ready"
-        job["video_segments_count"] = int(video_segments_count)
-        job["visual_frames_count"] = int(visual_frames_count)
+        if not preserve_workspace_ready:
+            job["video_segments_count"] = int(video_segments_count)
+            job["visual_frames_count"] = int(visual_frames_count)
+        job["companion_chunks_count"] = int(companion_chunks_count)
+        job["cross_links_count"] = int(cross_links_count)
+        job["drift_events_count"] = int(drift_events_count)
         job["peak_worker_count"] = max(1, int(peak_worker_count))
         job["wall_clock_ms"] = int(wall_clock_ms)
         job["cumulative_compute_ms"] = int(cumulative_compute_ms)
         job["estimated_cost_usd"] = round(float(estimated_cost_usd), 6)
         job["error_message"] = None
         job["completed_at"] = completed_at
+        if not preserve_workspace_ready:
+            ws = await self.get_workspace_by_id(workspace_id)
+            if ws is not None:
+                ws["status"] = "READY"
+                ws["updated_at"] = completed_at
+
+    async def create_attach_companion_job(
+        self,
+        slug: str,
+        *,
+        source_type: str,
+        title: str,
+        source_url: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], UUID] | None:
+        ws = self._workspaces.get(slug)
+        if ws is None:
+            return None
+        now = datetime.now(UTC)
+        comp = {
+            "id": uuid4(),
+            "workspace_id": ws["id"],
+            "source_type": source_type,
+            "title": title,
+            "source_url": source_url,
+            "metadata": {},
+            "status": "QUEUED",
+            "created_at": now,
+        }
+        ws["companions"].append(comp)
+        job_id = uuid4()
+        job = {
+            "id": job_id,
+            "workspace_id": ws["id"],
+            "job_kind": "ATTACH_COMPANION",
+            "status": "QUEUED",
+            "progress_pct": 0,
+            "current_stage_detail": "Queued companion ingestion",
+            "peak_worker_count": 1,
+            "video_segments_count": 0,
+            "visual_frames_count": 0,
+            "companion_chunks_count": 0,
+            "cross_links_count": 0,
+            "drift_events_count": 0,
+            "wall_clock_ms": None,
+            "cumulative_compute_ms": None,
+            "estimated_cost_usd": None,
+            "error_message": None,
+            "started_at": None,
+            "completed_at": None,
+            "created_at": now,
+        }
+        self._jobs[job_id] = job
+        ws["latest_job"] = job
+        return ws, comp, job_id
+
+    async def list_companion_sources(self, workspace_id: UUID) -> list[dict[str, Any]]:
         ws = await self.get_workspace_by_id(workspace_id)
-        if ws is not None:
-            ws["status"] = "READY"
-            ws["updated_at"] = completed_at
+        return list(ws["companions"]) if ws is not None else []
+
+    async def get_companion_source(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+    ) -> dict[str, Any] | None:
+        for comp in await self.list_companion_sources(workspace_id):
+            if comp["id"] == source_id:
+                return comp
+        return None
+
+    async def update_companion_source_status(
+        self,
+        source_id: UUID,
+        *,
+        status: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        for ws in self._workspaces.values():
+            for comp in ws["companions"]:
+                if comp["id"] == source_id:
+                    comp["status"] = status
+                    if metadata is not None:
+                        comp["metadata"] = {**(comp.get("metadata") or {}), **metadata}
+                    return
+
+    async def load_video_features_for_linking(
+        self,
+        workspace_id: UUID,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        segs = [
+            {
+                "id": s.get("id") or uuid4(),
+                "segment_index": s["segment_index"],
+                "start_sec": s["start_sec"],
+                "end_sec": s["end_sec"],
+                "text": s["text"],
+                "embedding": s["embedding_literal"],
+            }
+            for s in self._segments.get(workspace_id, [])
+        ]
+        frames = [
+            {
+                "id": f["id"],
+                "timestamp_sec": f["timestamp_sec"],
+                "frame_type": f["frame_type"],
+                "caption": f["caption"],
+                "ocr_text": f["ocr_text"],
+                "detected_symbols": f["detected_symbols"],
+                "detected_files": f["detected_files"],
+                "text_embedding": f["text_embedding_literal"],
+            }
+            for f in self._frames.get(workspace_id, [])
+        ]
+        return segs, frames
+
+    async def save_companion_chunks(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+        chunks: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        stored: list[dict[str, Any]] = []
+        for ch in chunks:
+            stored.append(
+                {
+                    "id": ch.get("id") or uuid4(),
+                    "workspace_id": workspace_id,
+                    "source_id": source_id,
+                    "source_type": str(ch["source_type"]),
+                    "locator": str(ch["locator"]),
+                    "title_or_symbol": ch.get("title_or_symbol"),
+                    "chunk_type": str(ch["chunk_type"]),
+                    "start_pos": int(ch["start_pos"]),
+                    "end_pos": int(ch["end_pos"]),
+                    "content": str(ch["content"]),
+                    "preview_image_url": ch.get("preview_image_url"),
+                    "metadata": dict(ch.get("metadata") or {}),
+                    "embedding": str(ch["embedding_literal"]),
+                }
+            )
+        self._companion_chunks[source_id] = stored
+        return stored
+
+    async def load_companion_chunks_for_linking(
+        self,
+        workspace_id: UUID,
+        *,
+        source_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for chunks in self._companion_chunks.values():
+            for ch in chunks:
+                if ch["workspace_id"] != workspace_id:
+                    continue
+                if source_type is not None and ch["source_type"] != source_type:
+                    continue
+                rows.append(dict(ch))
+        return rows
+
+    async def save_cross_modal_links(
+        self,
+        workspace_id: UUID,
+        source_type: str,
+        links: list[dict[str, Any]],
+        heatmap_updates: dict[str, str],
+    ) -> int:
+        stored = [{"id": uuid4(), **lnk} for lnk in links]
+        self._cross_links[(workspace_id, source_type)] = stored
+        ws = await self.get_workspace_by_id(workspace_id)
+        if ws is not None and heatmap_updates:
+            ws["heatmap_color_map"] = {**(ws.get("heatmap_color_map") or {}), **heatmap_updates}
+        return len(stored)
+
+    async def save_code_drift_events(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+        events: list[dict[str, Any]],
+    ) -> int:
+        stored = [
+            {
+                "id": uuid4(),
+                "workspace_id": workspace_id,
+                "source_id": source_id,
+                **ev,
+            }
+            for ev in events
+        ]
+        self._drift_events[source_id] = stored
+        return len(stored)
+
+    async def list_workspace_drift(
+        self,
+        slug: str,
+        *,
+        drift_status: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        ws = self._workspaces.get(slug)
+        if ws is None:
+            return None
+        ws_id = ws["id"]
+        chunk_by_id: dict[UUID, dict[str, Any]] = {}
+        for chunks in self._companion_chunks.values():
+            for ch in chunks:
+                chunk_by_id[ch["id"]] = ch
+
+        out: list[dict[str, Any]] = []
+        for events in self._drift_events.values():
+            for ev in events:
+                if ev["workspace_id"] != ws_id:
+                    continue
+                if drift_status is not None and ev["drift_status"] != drift_status:
+                    continue
+                cur_id = ev.get("current_chunk_id")
+                ch_obj = chunk_by_id.get(cur_id) if cur_id is not None else None
+                out.append(
+                    {
+                        "id": ev["id"],
+                        "source_id": ev["source_id"],
+                        "timestamp_sec": ev["timestamp_sec"],
+                        "source_channel": ev["source_channel"],
+                        "video_symbol": ev["video_symbol"],
+                        "video_file_hint": ev.get("video_file_hint"),
+                        "drift_status": ev["drift_status"],
+                        "current_chunk_id": cur_id,
+                        "current_locator": ch_obj["locator"] if ch_obj else None,
+                        "current_symbol": ch_obj["title_or_symbol"] if ch_obj else None,
+                        "current_start_pos": ch_obj["start_pos"] if ch_obj else None,
+                        "current_end_pos": ch_obj["end_pos"] if ch_obj else None,
+                        "commit_sha": ev.get("commit_sha"),
+                        "commit_date": ev.get("commit_date"),
+                        "explanation": ev["explanation"],
+                    }
+                )
+        out.sort(key=lambda e: e["timestamp_sec"])
+        return out
+
+    async def get_workspace_timeline(self, slug: str) -> dict[str, Any] | None:
+        ws = self._workspaces.get(slug)
+        if ws is None:
+            return None
+        ws_id = ws["id"]
+        keyframes = await self.list_visual_frames(slug) or []
+        drift_events = await self.list_workspace_drift(slug) or []
+        chunk_by_id: dict[UUID, dict[str, Any]] = {}
+        for chunks in self._companion_chunks.values():
+            for ch in chunks:
+                chunk_by_id[ch["id"]] = ch
+
+        follow_along: list[dict[str, Any]] = []
+        for (w_id, _stype), links in self._cross_links.items():
+            if w_id != ws_id:
+                continue
+            for lnk in links:
+                if not lnk.get("is_primary_follow_along"):
+                    continue
+                ch_item = chunk_by_id.get(lnk["companion_chunk_id"])
+                if ch_item is None:
+                    continue
+                follow_along.append(
+                    {
+                        "link_id": lnk["id"],
+                        "source_id": ch_item["source_id"],
+                        "source_type": lnk["source_type"],
+                        "companion_chunk_id": ch_item["id"],
+                        "locator": ch_item["locator"],
+                        "title_or_symbol": ch_item["title_or_symbol"],
+                        "chunk_type": ch_item["chunk_type"],
+                        "start_pos": ch_item["start_pos"],
+                        "end_pos": ch_item["end_pos"],
+                        "preview_image_url": ch_item["preview_image_url"],
+                        "start_sec": lnk["start_sec"],
+                        "end_sec": lnk["end_sec"],
+                        "score": lnk["score"],
+                        "match_type": lnk["match_type"],
+                        "matched_terms": lnk["matched_terms"],
+                    }
+                )
+        follow_along.sort(key=lambda x: (x["source_type"], x["start_sec"]))
+
+        comp_types = {str(c["source_type"]) for c in ws["companions"]}
+        if "pdf" in comp_types and "github" in comp_types:
+            mode = "video_both"
+        elif "pdf" in comp_types:
+            mode = "video_pdf"
+        elif "github" in comp_types:
+            mode = "video_github"
+        else:
+            mode = "video_only"
+
+        return {
+            "workspace_slug": ws["slug"],
+            "title": ws["title"],
+            "status": ws["status"],
+            "operating_mode": mode,
+            "video_source_type": ws["video_source_type"],
+            "video_url": ws["video_url"],
+            "video_duration_sec": ws["video_duration_sec"],
+            "heatmap_color_map": ws["heatmap_color_map"],
+            "companions": ws["companions"],
+            "chapters": ws["chapters"],
+            "keyframes": keyframes,
+            "follow_along": follow_along,
+            "drift_events": drift_events,
+        }
+
+    async def get_companion_item(
+        self,
+        slug: str,
+        source_id: UUID,
+        locator: str,
+    ) -> dict[str, Any] | None:
+        ws = self._workspaces.get(slug)
+        if ws is None:
+            return None
+        comp = await self.get_companion_source(ws["id"], source_id)
+        if comp is None:
+            return None
+        chunks = [
+            {
+                "id": ch["id"],
+                "locator": ch["locator"],
+                "title_or_symbol": ch["title_or_symbol"],
+                "chunk_type": ch["chunk_type"],
+                "start_pos": ch["start_pos"],
+                "end_pos": ch["end_pos"],
+                "content": ch["content"],
+                "preview_image_url": ch["preview_image_url"],
+                "metadata": ch["metadata"],
+            }
+            for ch in self._companion_chunks.get(source_id, [])
+            if ch["locator"] == locator
+        ]
+        if not chunks:
+            return None
+        return {
+            "workspace_slug": slug,
+            "workspace_id": ws["id"],
+            "source_id": comp["id"],
+            "source_type": comp["source_type"],
+            "title": comp["title"],
+            "source_metadata": dict(comp.get("metadata") or {}),
+            "locator": locator,
+            "chunks": chunks,
+        }
 
     async def finalize_job_failed(
         self,
@@ -488,10 +840,14 @@ async def client(
     async def _record_dispatch(ws_id: UUID, job_id: UUID) -> None:
         fake_repo.dispatched_jobs.append((ws_id, job_id))
 
+    async def _record_companion(ws_id: UUID, job_id: UUID, source_id: UUID) -> None:
+        fake_repo.dispatched_companions.append((ws_id, job_id, source_id))
+
     app = create_app(
         configured_settings,
         repository=fake_repo,  # type: ignore[arg-type]
         job_dispatcher=_record_dispatch,
+        companion_dispatcher=_record_companion,
     )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
