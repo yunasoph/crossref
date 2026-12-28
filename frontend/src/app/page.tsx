@@ -128,6 +128,7 @@ export default function HomePage() {
           aria-label="Workspace"
           value={selectedSlug}
           disabled={workspaces.length === 0}
+          suppressHydrationWarning
           onChange={(e) => {
             setSelectedSlug(e.target.value);
             setNote("");
@@ -147,6 +148,7 @@ export default function HomePage() {
 
         <button
           type="button"
+          suppressHydrationWarning
           onClick={() => void loadWorkspaceState()}
           aria-label={`Service status: ${statusMeta.label}. Click to refresh.`}
           className="cr-control inline-flex items-center gap-2 text-[13px] text-[var(--mute)]"
@@ -161,6 +163,7 @@ export default function HomePage() {
 
         <button
           type="button"
+          suppressHydrationWarning
           onClick={() => setModalOpen(true)}
           className="cr-control text-[13.5px]"
         >
@@ -172,15 +175,16 @@ export default function HomePage() {
         Find where it&apos;s explained and where it&apos;s built.
       </h1>
 
-      <form className="cr-search" onSubmit={handleSearchSubmit}>
+      <form className="cr-search" suppressHydrationWarning onSubmit={handleSearchSubmit}>
         <input
           ref={searchInputRef}
           aria-label="Question"
+          suppressHydrationWarning
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Ask about the talk or the code (press /)"
         />
-        <button type="submit" className="cr-primary">
+        <button type="submit" suppressHydrationWarning className="cr-primary">
           Search
         </button>
       </form>
@@ -191,6 +195,7 @@ export default function HomePage() {
             <button
               key={m.id}
               type="button"
+              suppressHydrationWarning
               className="cr-seg-btn"
               aria-pressed={mode === m.id}
               onClick={() => setMode(m.id)}
@@ -223,7 +228,12 @@ export default function HomePage() {
 
           <div className="px-[14px] py-3">
             <div className="mb-2 flex items-center justify-between gap-2 text-[13px] text-[var(--mute)]">
-              <button type="button" disabled className="cr-control text-[13px]">
+              <button
+                type="button"
+                disabled
+                suppressHydrationWarning
+                className="cr-control text-[13px]"
+              >
                 Play
               </button>
               <span className="italic opacity-85">Timeline heatmap fills after indexing</span>
@@ -279,11 +289,13 @@ export default function HomePage() {
         </article>
       </section>
 
-      <NewWorkspaceModal
-        open={modalOpen}
-        onClose={() => setModalOpen(false)}
-        onCreated={handleWorkspaceCreated}
-      />
+      {modalOpen && (
+        <NewWorkspaceModal
+          open={modalOpen}
+          onClose={() => setModalOpen(false)}
+          onCreated={handleWorkspaceCreated}
+        />
+      )}
     </main>
   );
 }
