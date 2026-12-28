@@ -208,6 +208,7 @@ async def execute_hybrid_search(
     encoder: QueryEncoderProtocol,
     reranker: RerankerProtocol,
     per_channel_limit: int = 30,
+    include_full_text: bool = False,
 ) -> dict[str, Any]:
     """Execute parallel Neon multi-modal search with weighted RRF, reranking, and X-Ray."""
     total_t0 = time.perf_counter()
@@ -570,28 +571,29 @@ async def execute_hybrid_search(
                 "matched_terms": matched,
             }
 
-        results_out.append(
-            {
-                "id": cand.item_id,
-                "modality": cand.modality,
-                "score": round(display_score, 4),
-                "citation_label": _format_citation_label(cand),
-                "title": str(title) if title else None,
-                "snippet": _candidate_snippet(cand),
-                "start_sec": start_sec,
-                "end_sec": end_sec,
-                "linked_video_sec": linked_video_sec,
-                "source_id": raw.get("source_id"),
-                "locator": raw.get("locator"),
-                "start_pos": raw.get("start_pos"),
-                "end_pos": raw.get("end_pos"),
-                "frame_type": raw.get("frame_type"),
-                "frame_url": frame_url,
-                "preview_image_url": preview_url,
-                "linked_companions": linked_briefs,
-                "xray": xray,
-            }
-        )
+        item_dict: dict[str, Any] = {
+            "id": cand.item_id,
+            "modality": cand.modality,
+            "score": round(display_score, 4),
+            "citation_label": _format_citation_label(cand),
+            "title": str(title) if title else None,
+            "snippet": _candidate_snippet(cand),
+            "start_sec": start_sec,
+            "end_sec": end_sec,
+            "linked_video_sec": linked_video_sec,
+            "source_id": raw.get("source_id"),
+            "locator": raw.get("locator"),
+            "start_pos": raw.get("start_pos"),
+            "end_pos": raw.get("end_pos"),
+            "frame_type": raw.get("frame_type"),
+            "frame_url": frame_url,
+            "preview_image_url": preview_url,
+            "linked_companions": linked_briefs,
+            "xray": xray,
+        }
+        if include_full_text:
+            item_dict["full_text"] = _candidate_passage(cand)
+        results_out.append(item_dict)
 
     total_ms = round((time.perf_counter() - total_t0) * 1000.0, 2)
     return {
