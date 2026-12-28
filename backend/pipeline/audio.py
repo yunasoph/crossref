@@ -69,7 +69,23 @@ class AcquiredMedia:
     tier: Literal["r2_upload", "ytdlp", "youtube_captions"]
     duration_sec: float
     audio_path: Path | None = None
+    video_path: Path | None = None
     fallback_words: list[TimedWord] = field(default_factory=list)
+
+
+def has_video_stream(media_path: Path) -> bool:
+    """Return True if media_path contains a primary video stream (ignoring cover art)."""
+    ffmpeg = resolve_ffmpeg_binary()
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-i", str(media_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for line in (proc.stderr or "").splitlines():
+        if "Video:" in line and "(attached pic)" not in line.lower():
+            return True
+    return False
 
 
 def resolve_ffmpeg_binary() -> str:
@@ -182,22 +198,34 @@ def _acquire_via_ytdlp(video_url: str, work_dir: Path, settings: Settings) -> Ac
 
     download_opts: dict[str, object] = {
         **common_opts,
-        "format": "bestaudio/best",
-        "outtmpl": str(work_dir / "source_audio.%(ext)s"),
+        "format": (
+            "best[height<=720][ext=mp4]/"
+            "bestvideo[height<=720]+bestaudio/"
+            "best[height<=720]/best"
+        ),
+        "ffmpeg_location": resolve_ffmpeg_binary(),
+        "merge_output_format": "mp4",
+        "outtmpl": str(work_dir / "source_media.%(ext)s"),
     }
     with yt_dlp.YoutubeDL(download_opts) as ydl:
         ydl.download([video_url])
 
-    candidates = sorted(work_dir.glob("source_audio.*"))
+    candidates = sorted(work_dir.glob("source_media.*"))
     if not candidates:
-        raise MediaAcquisitionError("yt-dlp completed without producing an audio file.")
-    audio_path = candidates[0]
-    probed = probe_duration_sec(audio_path)
+        raise MediaAcquisitionError("yt-dlp completed without producing a media file.")
+    media_path = candidates[0]
+    probed = probe_duration_sec(media_path)
     if probed > settings.max_video_duration_sec:
         raise MediaDurationLimitError(
             f"Video duration ({int(probed)}s) exceeds the {settings.max_video_duration_sec}s limit."
         )
-    return AcquiredMedia(tier="ytdlp", duration_sec=probed, audio_path=audio_path)
+    video_path = media_path if has_video_stream(media_path) else None
+    return AcquiredMedia(
+        tier="ytdlp",
+        duration_sec=probed,
+        audio_path=media_path,
+        video_path=video_path,
+    )
 
 
 def _captions_to_words(entries: Sequence[object]) -> tuple[list[TimedWord], float]:
@@ -281,7 +309,13 @@ def acquire_media(
                 f"Video duration ({int(duration)}s) exceeds the "
                 f"{settings.max_video_duration_sec}s limit."
             )
-        return AcquiredMedia(tier="r2_upload", duration_sec=duration, audio_path=dest)
+        video_path = dest if has_video_stream(dest) else None
+        return AcquiredMedia(
+            tier="r2_upload",
+            duration_sec=duration,
+            audio_path=dest,
+            video_path=video_path,
+        )
 
     # YouTube: try Tier 2 (yt-dlp) first, then Tier 3 (caption-only fallback).
     try:

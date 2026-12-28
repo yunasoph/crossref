@@ -46,7 +46,11 @@ class DatabasePoolManager:
             max_idle=self._max_idle,
             open=False,
             check=AsyncConnectionPool.check_connection,
-            kwargs={"row_factory": dict_row, "autocommit": False},
+            kwargs={
+                "row_factory": dict_row,
+                "autocommit": False,
+                "prepare_threshold": None,
+            },
         )
         await pool.open()
         self._pool = pool

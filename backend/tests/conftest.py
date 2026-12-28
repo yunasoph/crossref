@@ -26,6 +26,7 @@ class FakeWorkspaceRepository:
         self._spans: dict[UUID, dict[str, Any]] = {}
         self._segments: dict[UUID, list[dict[str, Any]]] = {}
         self._chapters: dict[UUID, list[dict[str, Any]]] = {}
+        self._frames: dict[UUID, list[dict[str, Any]]] = {}
         self.dispatched_jobs: list[tuple[UUID, UUID]] = []
 
     async def ping_db(self) -> tuple[bool, bool, float | None]:
@@ -256,12 +257,77 @@ class FakeWorkspaceRepository:
             ws["updated_at"] = datetime.now(UTC)
         return len(stored_chapters), len(segments)
 
+    async def save_visual_frames(
+        self,
+        workspace_id: UUID,
+        frames: list[dict[str, Any]],
+    ) -> int:
+        stored: list[dict[str, Any]] = []
+        for frame in frames:
+            vis_lit = frame.get("visual_embedding_literal")
+            if frame["frame_type"] == "speaker":
+                vis_lit = None
+            text_dim = len(str(frame["text_embedding_literal"]).strip("[]").split(","))
+            vis_dim = (
+                len(str(vis_lit).strip("[]").split(","))
+                if vis_lit is not None
+                else None
+            )
+            stored.append(
+                {
+                    "id": uuid4(),
+                    "timestamp_sec": float(frame["timestamp_sec"]),
+                    "frame_url": str(frame["frame_url"]),
+                    "frame_type": str(frame["frame_type"]),
+                    "caption": str(frame["caption"]),
+                    "ocr_text": str(frame.get("ocr_text") or ""),
+                    "detected_symbols": list(frame.get("detected_symbols") or []),
+                    "detected_files": list(frame.get("detected_files") or []),
+                    "text_embedding_dim": text_dim,
+                    "visual_embedding_dim": vis_dim,
+                    "text_embedding_literal": frame["text_embedding_literal"],
+                    "visual_embedding_literal": vis_lit,
+                }
+            )
+        self._frames[workspace_id] = stored
+        return len(stored)
+
+    async def list_visual_frames(
+        self,
+        slug: str,
+        *,
+        frame_type: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        ws = self._workspaces.get(slug)
+        if ws is None:
+            return None
+        rows = list(self._frames.get(ws["id"], []))
+        if frame_type is not None:
+            rows = [r for r in rows if r["frame_type"] == frame_type]
+        rows.sort(key=lambda r: r["timestamp_sec"])
+        return [
+            {
+                "id": r["id"],
+                "timestamp_sec": r["timestamp_sec"],
+                "frame_url": r["frame_url"],
+                "frame_type": r["frame_type"],
+                "caption": r["caption"],
+                "ocr_text": r["ocr_text"],
+                "detected_symbols": r["detected_symbols"],
+                "detected_files": r["detected_files"],
+                "text_embedding_dim": r["text_embedding_dim"],
+                "visual_embedding_dim": r["visual_embedding_dim"],
+            }
+            for r in rows
+        ]
+
     async def finalize_job_ready(
         self,
         job_id: UUID,
         workspace_id: UUID,
         *,
         video_segments_count: int,
+        visual_frames_count: int = 0,
         peak_worker_count: int,
         wall_clock_ms: int,
         cumulative_compute_ms: int,
@@ -273,6 +339,7 @@ class FakeWorkspaceRepository:
         job["progress_pct"] = 100
         job["current_stage_detail"] = "Ready"
         job["video_segments_count"] = int(video_segments_count)
+        job["visual_frames_count"] = int(visual_frames_count)
         job["peak_worker_count"] = max(1, int(peak_worker_count))
         job["wall_clock_ms"] = int(wall_clock_ms)
         job["cumulative_compute_ms"] = int(cumulative_compute_ms)
@@ -375,13 +442,14 @@ def configured_settings() -> Settings:
         _env_file=None,  # type: ignore[call-arg]
         app_env="test",
         cors_origins="http://localhost:3000,http://127.0.0.1:3000",
-        database_url="postgresql://tester:secret@ep-real-987654.us-east-2.aws.neon.tech/crossref",
-        r2_account_id="testacct123456",
-        r2_access_key_id="AKIAIOSFODNN7TEST",
-        r2_secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYTESTKEY",
-        r2_bucket_name="crossref-test",
-        r2_public_base_url="https://pub-test.r2.dev",
-        r2_presign_expires_sec=900,
+        database_url="postgresql://tester:secret@ep-real-987654-pooler.us-east-2.aws.neon.tech/crossref",
+        aws_endpoint_url_s3="https://br-test.storage.c-1.us-east-1.aws.neon.tech",
+        aws_access_key_id="nak_test123456",
+        aws_secret_access_key="secret_test_key_123456",
+        aws_region="us-east-1",
+        s3_bucket_name="crossref-test",
+        s3_public_base_url="https://br-test.storage.c-1.us-east-1.aws.neon.tech/crossref-test",
+        s3_presign_expires_sec=900,
         pipeline_dispatch_mode="disabled",
     )
 
@@ -393,6 +461,11 @@ def unconfigured_settings() -> Settings:
         app_env="test",
         cors_origins="http://localhost:3000",
         database_url="",
+        aws_endpoint_url_s3="",
+        aws_access_key_id="",
+        aws_secret_access_key="",
+        s3_bucket_name="crossref-test",
+        s3_public_base_url="",
         r2_account_id="",
         r2_access_key_id="",
         r2_secret_access_key="",

@@ -112,6 +112,7 @@ async def stream_job_events(
                         "status": job["status"],
                         "progress_pct": job["progress_pct"],
                         "video_segments_count": job.get("video_segments_count") or 0,
+                        "visual_frames_count": job.get("visual_frames_count") or 0,
                         "peak_worker_count": job.get("peak_worker_count") or 1,
                         "wall_clock_ms": job.get("wall_clock_ms"),
                         "cumulative_compute_ms": job.get("cumulative_compute_ms"),

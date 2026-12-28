@@ -15,6 +15,7 @@ class HealthResponse(BaseModel):
     db_status: Literal["connected", "unconfigured", "error"]
     pgvector_installed: bool
     db_latency_ms: float | None = None
+    storage_configured: bool
     r2_configured: bool
     onnx_ready: bool
     cold_start: bool
@@ -201,3 +202,29 @@ class WorkspaceTraceResponse(BaseModel):
     completed_at: datetime | None = None
     counts: TraceArtifactCounts
     spans: list[TraceSpanOut] = Field(default_factory=list)
+
+
+class VisualFrameOut(BaseModel):
+    id: UUID
+    timestamp_sec: float
+    frame_url: str
+    frame_type: Literal[
+        "code_editor",
+        "terminal",
+        "architecture_diagram",
+        "equation",
+        "slide",
+        "speaker",
+    ]
+    caption: str
+    ocr_text: str = ""
+    detected_symbols: list[str] = Field(default_factory=list)
+    detected_files: list[str] = Field(default_factory=list)
+    text_embedding_dim: int
+    visual_embedding_dim: int | None = None
+
+
+class VisualFrameListResponse(BaseModel):
+    workspace_slug: str
+    total: int
+    frames: list[VisualFrameOut]
