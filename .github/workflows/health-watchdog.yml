@@ -1,0 +1,74 @@
+name: CrossRef Health Watchdog
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CROSSREF_API_URL: ${{ vars.CROSSREF_API_URL }}
+    steps:
+      - name: Check API health, public showcases, WebP assets, and YouTube oEmbed
+        shell: bash
+        run: |
+          if [ -z "$CROSSREF_API_URL" ]; then
+            echo "CROSSREF_API_URL repository variable is not set yet; skipping probe."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          base = os.environ["CROSSREF_API_URL"].rstrip("/")
+
+          def get_json(url: str) -> dict:
+              with urllib.request.urlopen(url, timeout=30) as resp:
+                  if resp.status != 200:
+                      raise RuntimeError(f"GET {url} returned HTTP {resp.status}")
+                  return json.loads(resp.read().decode("utf-8"))
+
+          health = get_json(f"{base}/api/v1/health")
+          if not health.get("db_connected"):
+              raise RuntimeError(f"Database unhealthy: {health}")
+          print("Health OK:", health.get("db_latency_ms"), "ms")
+
+          expected = {
+              "raft-consensus-talk",
+              "flash-attention-io-paper",
+              "distributed-token-bucket-repo",
+          }
+          ws_payload = get_json(f"{base}/api/v1/workspaces")
+          found = {w["slug"]: w for w in ws_payload.get("workspaces", []) if w.get("is_public_demo")}
+          missing = sorted(expected - set(found))
+          if missing:
+              raise RuntimeError(f"Missing public showcase workspaces: {missing}")
+
+          for slug in sorted(expected):
+              ws = found[slug]
+              if ws.get("status") != "READY":
+                  raise RuntimeError(f"Showcase workspace {slug} status={ws.get('status')}")
+              frames = get_json(f"{base}/api/v1/workspaces/{slug}/frames").get("frames", [])
+              if not frames:
+                  raise RuntimeError(f"No visual frames returned for {slug}")
+              frame_url = frames[0]["frame_url"]
+              req = urllib.request.Request(frame_url, method="HEAD")
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  if resp.status != 200:
+                      raise RuntimeError(f"Frame asset {frame_url} returned HTTP {resp.status}")
+
+              video_url = ws.get("video_url", "")
+              if "youtube.com" in video_url or "youtu.be" in video_url:
+                  oembed = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(video_url, safe="")
+                  with urllib.request.urlopen(oembed, timeout=15) as resp:
+                      if resp.status != 200:
+                          raise RuntimeError(f"YouTube oEmbed failed for {video_url}: HTTP {resp.status}")
+              print(f"Showcase OK: {slug} ({len(frames)} frames)")
+          PY
