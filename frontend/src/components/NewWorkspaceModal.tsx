@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { client, type Workspace } from "@/lib/client";
+import { CloseIcon } from "./icons";
 
 interface NewWorkspaceModalProps {
   open: boolean;
   onClose: () => void;
-  onCreated: (workspace: Workspace) => void;
+  onCreated: (workspace: Workspace, jobId: string) => void;
 }
 
 export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModalProps) {
@@ -19,6 +20,8 @@ export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModa
   const [pdfUrl, setPdfUrl] = useState("");
   const [pdfFile, setPdfFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const [uploadLabel, setUploadLabel] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -31,6 +34,15 @@ export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModa
     }
   }, [open]);
 
+  const modePreview = useMemo(() => {
+    const hasPdf = Boolean(pdfUrl.trim() || pdfFile);
+    const hasCode = Boolean(repoUrl.trim());
+    if (hasPdf && hasCode) return "Video + PDF + Code";
+    if (hasPdf) return "Video + PDF";
+    if (hasCode) return "Video + Code";
+    return "Video Only";
+  }, [pdfUrl, pdfFile, repoUrl]);
+
   function resetForm() {
     setSourceMode("link");
     setTitle("");
@@ -39,6 +51,8 @@ export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModa
     setRepoUrl("");
     setPdfUrl("");
     setPdfFile(null);
+    setUploadPct(null);
+    setUploadLabel("");
     setError(null);
   }
 
@@ -62,17 +76,25 @@ export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModa
     }
 
     setSubmitting(true);
+    setUploadPct(null);
+    setUploadLabel("");
     try {
-      const workspace = await client.createWorkspace({
-        title: title.trim() || undefined,
-        videoUrl: sourceMode === "link" ? videoUrl.trim() : undefined,
-        videoFile: sourceMode === "file" ? videoFile ?? undefined : undefined,
-        repoUrl: repoUrl.trim() || undefined,
-        pdfUrl: pdfFile ? undefined : pdfUrl.trim() || undefined,
-        pdfFile: pdfFile ?? undefined,
-      });
+      const result = await client.createWorkspace(
+        {
+          title: title.trim() || undefined,
+          videoUrl: sourceMode === "link" ? videoUrl.trim() : undefined,
+          videoFile: sourceMode === "file" ? videoFile ?? undefined : undefined,
+          repoUrl: repoUrl.trim() || undefined,
+          pdfUrl: pdfFile ? undefined : pdfUrl.trim() || undefined,
+          pdfFile: pdfFile ?? undefined,
+        },
+        (pct, label) => {
+          setUploadPct(pct);
+          setUploadLabel(label);
+        },
+      );
       resetForm();
-      onCreated(workspace);
+      onCreated(result.workspace, result.jobId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not create workspace.");
     } finally {
@@ -87,17 +109,21 @@ export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModa
       onClick={(e) => {
         if (e.target === dialogRef.current) handleClose();
       }}
-      className="cr-dialog m-auto w-[min(460px,92vw)] rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-[22px] text-[var(--ink)]"
+      className="cr-dialog m-auto w-[min(490px,92vw)] p-[22px]"
     >
       <div className="mb-4 flex items-center justify-between gap-3">
-        <h2 className="m-0 text-[18px] font-semibold tracking-[-0.02em]">New workspace</h2>
+        <div className="flex items-center gap-2">
+          <h2 className="m-0 text-[18px] font-semibold tracking-[-0.02em]">New workspace</h2>
+          <span className="cr-badge">{modePreview}</span>
+        </div>
         <button
           type="button"
           onClick={handleClose}
           disabled={submitting}
-          className="cr-control text-[13px]"
+          className="cr-control inline-flex items-center gap-1"
         >
-          Close
+          <CloseIcon width={13} height={13} />
+          <span>Close</span>
         </button>
       </div>
 
@@ -187,22 +213,32 @@ export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModa
           />
         </div>
 
+        {uploadPct !== null && (
+          <div className="space-y-1">
+            <div className="flex justify-between text-[12px] text-[var(--mute)]">
+              <span>{uploadLabel}</span>
+              <span className="tabular-nums font-mono">{uploadPct}%</span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--sunk)]">
+              <div
+                className="h-full rounded-full bg-[var(--code)] transition-all"
+                style={{ width: `${uploadPct}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {error && (
-          <p className="m-0 rounded-lg border border-[var(--line)] bg-[var(--sunk)] px-3 py-2 text-[13px] text-[var(--err)]">
+          <p className="m-0 rounded-lg border border-[color-mix(in_srgb,var(--err)_35%,var(--line))] bg-[var(--sunk)] px-3 py-2 text-[13px] text-[var(--err)]">
             {error}
           </p>
         )}
 
         <div className="mt-1 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={handleClose}
-            disabled={submitting}
-            className="cr-control text-[13.5px]"
-          >
+          <button type="button" onClick={handleClose} disabled={submitting} className="cr-control">
             Cancel
           </button>
-          <button type="submit" disabled={submitting} className="cr-primary text-[13.5px]">
+          <button type="submit" disabled={submitting} className="cr-primary">
             {submitting ? "Creating…" : "Create workspace"}
           </button>
         </div>
