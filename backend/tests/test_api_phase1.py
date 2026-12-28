@@ -217,3 +217,15 @@ def test_private_bucket_presigned_read_url(configured_settings: Settings) -> Non
     assert parsed.netloc == "br-test.storage.c-1.us-east-1.aws.neon.tech"
     assert parsed.path == "/crossref-test/workspaces/abc/frames/frame_000.webp"
     assert parse_qs(parsed.query).get("X-Amz-Algorithm") == ["AWS4-HMAC-SHA256"]
+
+
+def test_create_selector_event_loop_returns_selector_loop() -> None:
+    import asyncio
+
+    from backend.db.pool import create_selector_event_loop
+
+    loop = create_selector_event_loop()
+    try:
+        assert isinstance(loop, asyncio.SelectorEventLoop)
+    finally:
+        loop.close()

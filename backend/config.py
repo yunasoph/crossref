@@ -97,6 +97,15 @@ class Settings(BaseSettings):
     rrf_weight_siglip: float = 1.1
     rerank_top_n: int = 15
 
+    # Two-Part Copilot, NLI & Rate Limits (Phase 6)
+    nli_onnx_model_name: str = "Xenova/nli-deberta-v3-small"
+    copilot_model_name: str = "qwen/qwen3.8-27b"
+    groq_api_base_url: str = "https://api.groq.com/openai/v1"
+    copilot_top_k: int = 6
+    rate_limit_enabled: bool = True
+    rate_limit_ingestions_per_day: int = 3
+    rate_limit_copilot_per_day: int = 20
+
     @model_validator(mode="after")
     def _strip_string_fields(self) -> Settings:
         for field_name in type(self).model_fields:
@@ -165,6 +174,15 @@ class Settings(BaseSettings):
     def r2_configured(self) -> bool:
         """Backward-compatible alias for storage_configured."""
         return self.storage_configured
+
+    @property
+    def llm_configured(self) -> bool:
+        """Return True when a non-placeholder Groq API key is configured."""
+        return self.groq_api_key.strip() not in {
+            "",
+            "gsk_your_groq_api_key",
+            "your_groq_api_key",
+        }
 
 
 @lru_cache(maxsize=1)

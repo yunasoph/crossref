@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class HealthResponse(BaseModel):
@@ -413,3 +413,83 @@ class WorkspaceSearchResponse(BaseModel):
     total: int
     results: list[SearchResultItemOut]
     telemetry: SearchTelemetryOut
+
+
+# --- Phase 6: Two-Part Citation-Locked Copilot & NLI Verifier ---
+
+NliVerdict = Literal["VERIFIED", "PARTIAL", "UNSUPPORTED"]
+
+
+class CopilotAskRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    mode: RetrievalMode = "hybrid_rrf_rerank"
+    scope: SearchScope = "all"
+    top_k: int = Field(default=6, ge=1, le=12)
+    include_deep_dive: bool = True
+    current_video_sec: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_query_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and not data.get("question") and data.get("query"):
+            return {**data, "question": data["query"]}
+        return data
+
+
+class CopilotEvidenceCardOut(BaseModel):
+    id: UUID
+    citation_label: str
+    modality: Literal["video", "visual", "pdf", "github"]
+    score: float
+    title: str | None = None
+    snippet: str
+    start_sec: float | None = None
+    end_sec: float | None = None
+    linked_video_sec: float | None = None
+    source_id: UUID | None = None
+    locator: str | None = None
+    start_pos: int | None = None
+    end_pos: int | None = None
+    frame_type: str | None = None
+    frame_url: str | None = None
+    preview_image_url: str | None = None
+    xray: CandidateXRayOut | None = None
+
+
+class CopilotDriftNoteOut(BaseModel):
+    video_symbol: str
+    drift_status: Literal[
+        "EXACT_MATCH",
+        "RENAMED_OR_MOVED",
+        "SIGNATURE_CHANGED",
+        "REMOVED",
+    ]
+    timestamp_sec: float
+    video_file_hint: str | None = None
+    current_locator: str | None = None
+    current_symbol: str | None = None
+    explanation: str
+
+
+class SentenceVerificationOut(BaseModel):
+    sentence_index: int
+    sentence: str
+    cleaned_claim: str
+    citations: list[str] = Field(default_factory=list)
+    invalid_citations: list[str] = Field(default_factory=list)
+    supporting_citation: str | None = None
+    entailment_score: float
+    contradiction_score: float = 0.0
+    neutral_score: float = 0.0
+    verdict: NliVerdict
+
+
+class CopilotVerificationEventOut(BaseModel):
+    context_kind: Literal["verified_source"] = "verified_source"
+    abstained: bool
+    faithfulness_score: float
+    verified_count: int
+    partial_count: int
+    unsupported_count: int
+    nli_latency_ms: float
+    sentences: list[SentenceVerificationOut] = Field(default_factory=list)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -17,6 +17,15 @@ from backend.config import Settings
 from backend.db.repository import slugify
 from backend.main import create_app
 from backend.retrieval.encoders import EncodedQuery
+from backend.retrieval.nli_verifier import (
+    AnswerVerificationResult,
+    NliVerdict,
+    SentenceVerification,
+    classify_entailment,
+    extract_inline_citations,
+    is_explicit_abstention,
+    split_claim_sentences,
+)
 
 
 class FakeWorkspaceRepository:
@@ -1025,6 +1034,7 @@ def configured_settings() -> Settings:
         s3_bucket_name="crossref-test",
         s3_public_base_url="https://br-test.storage.c-1.us-east-1.aws.neon.tech/crossref-test",
         s3_presign_expires_sec=900,
+        groq_api_key="gsk_test_key_123456",
         pipeline_dispatch_mode="disabled",
     )
 
@@ -1104,12 +1114,164 @@ def fake_reranker() -> DeterministicTestReranker:
     return DeterministicTestReranker()
 
 
+class DeterministicTestNliVerifier:
+    """Fast deterministic token-overlap NLI double for API tests."""
+
+    def verify_answer(
+        self,
+        answer_text: str,
+        *,
+        evidence_by_label: Mapping[str, str],
+        valid_labels: set[str],
+    ) -> AnswerVerificationResult:
+        raw_sentences = split_claim_sentences(answer_text)
+        parsed = [extract_inline_citations(s, valid_labels) for s in raw_sentences]
+        any_cites = any(bool(v or inv) for v, inv, _ in parsed)
+        if not any_cites and is_explicit_abstention(answer_text):
+            items = [
+                SentenceVerification(
+                    sentence_index=i,
+                    sentence=s,
+                    cleaned_claim=c,
+                    citations=[],
+                    invalid_citations=[],
+                    supporting_citation=None,
+                    entailment_score=1.0,
+                    contradiction_score=0.0,
+                    neutral_score=0.0,
+                    verdict="VERIFIED",
+                )
+                for i, (s, (_v, _inv, c)) in enumerate(zip(raw_sentences, parsed, strict=True))
+            ]
+            return AnswerVerificationResult(
+                abstained=True,
+                faithfulness_score=1.0,
+                verified_count=len(items),
+                partial_count=0,
+                unsupported_count=0,
+                nli_latency_ms=3.2,
+                sentences=items,
+            )
+
+        items = []
+        v_cnt = p_cnt = u_cnt = 0
+        total = 0.0
+        for i, (s, (valid_c, invalid_c, cleaned)) in enumerate(
+            zip(raw_sentences, parsed, strict=True)
+        ):
+            verdict: NliVerdict
+            if not valid_c:
+                verdict = "UNSUPPORTED"
+                score = 0.0
+                sup = None
+            else:
+                claim_tokens = set(re.findall(r"[a-z0-9_]{3,}", cleaned.lower()))
+                best_score = 0.0
+                sup = valid_c[0]
+                for lbl in valid_c:
+                    ev_tokens = set(
+                        re.findall(r"[a-z0-9_]{3,}", evidence_by_label.get(lbl, "").lower())
+                    )
+                    ov = len(claim_tokens & ev_tokens) / max(len(claim_tokens), 1)
+                    if ov > best_score:
+                        best_score = ov
+                        sup = lbl
+                score = round(min(1.0, best_score), 4)
+                verdict = classify_entailment(score)
+            if verdict == "VERIFIED":
+                v_cnt += 1
+            elif verdict == "PARTIAL":
+                p_cnt += 1
+            else:
+                u_cnt += 1
+            total += score
+            items.append(
+                SentenceVerification(
+                    sentence_index=i,
+                    sentence=s,
+                    cleaned_claim=cleaned,
+                    citations=valid_c,
+                    invalid_citations=invalid_c,
+                    supporting_citation=sup,
+                    entailment_score=score,
+                    contradiction_score=round(max(0.0, 1.0 - score) * 0.2, 4),
+                    neutral_score=round(max(0.0, 1.0 - score) * 0.8, 4),
+                    verdict=verdict,
+                )
+            )
+        return AnswerVerificationResult(
+            abstained=False,
+            faithfulness_score=round(total / max(len(items), 1), 4),
+            verified_count=v_cnt,
+            partial_count=p_cnt,
+            unsupported_count=u_cnt,
+            nli_latency_ms=4.1,
+            sentences=items,
+        )
+
+
+class DeterministicTestCopilotLLM:
+    """Fast configurable streaming LLM double for Two-Part Copilot API tests."""
+
+    def __init__(
+        self,
+        *,
+        configured: bool = True,
+        part1_tokens: list[str] | None = None,
+        part2_tokens: list[str] | None = None,
+    ) -> None:
+        self._configured = configured
+        self.part1_tokens = part1_tokens
+        self.part2_tokens = part2_tokens
+        self.calls: list[list[dict[str, str]]] = []
+
+    @property
+    def is_configured(self) -> bool:
+        return self._configured
+
+    async def stream_chat(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        max_tokens: int,
+        temperature: float,
+    ) -> AsyncIterator[str]:
+        _ = (max_tokens, temperature)
+        self.calls.append([dict(m) for m in messages])
+        sys_msg = messages[0]["content"] if messages else ""
+        is_part2 = "Part 2: Concept Deep-Dive" in sys_msg
+        if is_part2:
+            tokens = self.part2_tokens or [
+                "A token bucket ",
+                "replenishes capacity smoothly over time [video:999].",
+            ]
+        else:
+            tokens = self.part1_tokens or [
+                "Redis token bucket rate limiter absorbs burst traffic ",
+                "[video:0].",
+            ]
+        for tok in tokens:
+            yield tok
+
+
+@pytest.fixture
+def fake_nli_verifier() -> DeterministicTestNliVerifier:
+    return DeterministicTestNliVerifier()
+
+
+@pytest.fixture
+def fake_copilot_llm() -> DeterministicTestCopilotLLM:
+    return DeterministicTestCopilotLLM()
+
+
 @pytest.fixture
 async def client(
     configured_settings: Settings,
     fake_repo: FakeWorkspaceRepository,
     fake_encoder: DeterministicTestEncoder,
     fake_reranker: DeterministicTestReranker,
+    fake_nli_verifier: DeterministicTestNliVerifier,
+    fake_copilot_llm: DeterministicTestCopilotLLM,
 ) -> AsyncIterator[AsyncClient]:
     async def _record_dispatch(ws_id: UUID, job_id: UUID) -> None:
         fake_repo.dispatched_jobs.append((ws_id, job_id))
@@ -1124,6 +1286,8 @@ async def client(
         companion_dispatcher=_record_companion,
         query_encoder=fake_encoder,
         reranker=fake_reranker,
+        nli_verifier=fake_nli_verifier,
+        copilot_llm=fake_copilot_llm,
     )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:

@@ -7,7 +7,7 @@ from typing import Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from backend.api.deps import (
     CompanionDispatcher,
@@ -17,10 +17,12 @@ from backend.api.deps import (
     get_job_dispatcher,
     get_presigner,
     get_query_encoder,
+    get_rate_limiter,
     get_repository,
     get_reranker,
     require_db_configured,
 )
+from backend.api.rate_limit import SlidingWindowIpRateLimiter
 from backend.config import Settings
 from backend.db.repository import WorkspaceRepository
 from backend.retrieval.encoders import QueryEncoderProtocol
@@ -212,10 +214,32 @@ async def list_workspace_frames(
 async def attach_companion(
     slug: str,
     payload: AttachCompanionRequest,
+    request: Request,
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    settings: Settings = Depends(get_app_settings),  # noqa: B008
+    rate_limiter: SlidingWindowIpRateLimiter = Depends(get_rate_limiter),  # noqa: B008
     dispatch_companion: CompanionDispatcher = Depends(get_companion_dispatcher),  # noqa: B008
 ) -> AttachCompanionResponse:
     """Attach a PDF or GitHub repo to an existing workspace without re-transcribing video."""
+    lookup_id = getattr(repo, "get_workspace_id_by_slug", None)
+    if callable(lookup_id):
+        existing_ws_id = await lookup_id(slug)
+    else:
+        existing_ws = await repo.get_workspace_by_slug(slug)
+        existing_ws_id = existing_ws["id"] if existing_ws is not None else None
+    if existing_ws_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{slug}' was not found.",
+        )
+
+    rate_limiter.enforce(
+        request,
+        bucket="custom_ingestion",
+        limit=settings.rate_limit_ingestions_per_day,
+        enabled=settings.rate_limit_enabled,
+    )
+
     url = payload.source_url.strip()
     default_title = posixpath.basename(urlparse(url).path.rstrip("/")) or (
         "PDF Companion" if payload.source_type == "pdf" else "GitHub Repository"
@@ -411,10 +435,19 @@ async def search_workspace(
 )
 async def create_workspace(
     payload: CreateWorkspaceRequest,
+    request: Request,
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    settings: Settings = Depends(get_app_settings),  # noqa: B008
+    rate_limiter: SlidingWindowIpRateLimiter = Depends(get_rate_limiter),  # noqa: B008
     dispatch_job: JobDispatcher = Depends(get_job_dispatcher),  # noqa: B008
 ) -> CreateWorkspaceResponse:
     """Create a QUEUED workspace and ingestion job, then dispatch async ingestion."""
+    rate_limiter.enforce(
+        request,
+        bucket="custom_ingestion",
+        limit=settings.rate_limit_ingestions_per_day,
+        enabled=settings.rate_limit_enabled,
+    )
     video_source_type = _infer_video_source_type(payload.video_url, payload.video_source_type)
     title = _derive_title(payload)
     companions = _normalize_companions(payload)
