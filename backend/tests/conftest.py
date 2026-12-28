@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import json
+import re
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
+import numpy as np
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from backend.config import Settings
 from backend.db.repository import slugify
 from backend.main import create_app
+from backend.retrieval.encoders import EncodedQuery
 
 
 class FakeWorkspaceRepository:
@@ -703,6 +707,218 @@ class FakeWorkspaceRepository:
             "chunks": chunks,
         }
 
+    @staticmethod
+    def _cos_sim(vec_raw: str, query_raw: str) -> float:
+        a = np.asarray(json.loads(vec_raw), dtype=np.float32)
+        b = np.asarray(json.loads(query_raw), dtype=np.float32)
+        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+        return max(0.0, float(np.dot(a, b) / denom)) if denom > 0.0 else 0.0
+
+    @staticmethod
+    def _lex_score(query_text: str, haystack: str) -> float:
+        terms = list(dict.fromkeys(re.findall(r"[A-Za-z0-9_]{2,}", query_text.lower())))
+        if not terms:
+            return 0.0
+        low = haystack.lower()
+        hits = sum(1 for t in terms if t in low)
+        return float(hits) / float(len(terms)) if hits > 0 else 0.0
+
+    async def search_video_segments_dense(
+        self,
+        workspace_id: UUID,
+        vector_literal: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        ch_titles = {c["id"]: c["title"] for c in self._chapters.get(workspace_id, [])}
+        rows: list[dict[str, Any]] = []
+        for seg in self._segments.get(workspace_id, []):
+            score = self._cos_sim(seg["embedding_literal"], vector_literal)
+            rows.append(
+                {
+                    "id": seg.get("id") or uuid4(),
+                    "segment_index": seg["segment_index"],
+                    "start_sec": seg["start_sec"],
+                    "end_sec": seg["end_sec"],
+                    "text": seg["text"],
+                    "chapter_title": ch_titles.get(seg.get("chapter_id")),
+                    "score": score,
+                }
+            )
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        return rows[:limit]
+
+    async def search_video_segments_lexical(
+        self,
+        workspace_id: UUID,
+        query_text: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for seg in self._segments.get(workspace_id, []):
+            score = self._lex_score(query_text, str(seg["text"]))
+            if score > 0.0:
+                rows.append(
+                    {
+                        "id": seg.get("id") or uuid4(),
+                        "segment_index": seg["segment_index"],
+                        "start_sec": seg["start_sec"],
+                        "end_sec": seg["end_sec"],
+                        "text": seg["text"],
+                        "chapter_title": None,
+                        "score": score,
+                    }
+                )
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        return rows[:limit]
+
+    async def search_visual_frames_dense(
+        self,
+        workspace_id: UUID,
+        vector_literal: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for f in self._frames.get(workspace_id, []):
+            score = self._cos_sim(f["text_embedding_literal"], vector_literal)
+            rows.append({**f, "score": score})
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        return rows[:limit]
+
+    async def search_visual_frames_siglip(
+        self,
+        workspace_id: UUID,
+        vector_literal: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for f in self._frames.get(workspace_id, []):
+            vis = f.get("visual_embedding_literal")
+            if vis is None:
+                continue
+            score = self._cos_sim(vis, vector_literal)
+            rows.append({**f, "score": score})
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        return rows[:limit]
+
+    async def search_visual_frames_lexical(
+        self,
+        workspace_id: UUID,
+        query_text: str,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for f in self._frames.get(workspace_id, []):
+            hay = " ".join(
+                [
+                    str(f.get("caption") or ""),
+                    str(f.get("ocr_text") or ""),
+                    " ".join(f.get("detected_symbols") or []),
+                ]
+            )
+            score = self._lex_score(query_text, hay)
+            if score > 0.0:
+                rows.append({**f, "score": score})
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        return rows[:limit]
+
+    async def search_companion_chunks_dense(
+        self,
+        workspace_id: UUID,
+        vector_literal: str,
+        *,
+        source_type: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for chunks in self._companion_chunks.values():
+            for ch in chunks:
+                if ch["workspace_id"] != workspace_id:
+                    continue
+                if source_type is not None and ch["source_type"] != source_type:
+                    continue
+                score = self._cos_sim(ch["embedding"], vector_literal)
+                rows.append({**ch, "score": score})
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        return rows[:limit]
+
+    async def search_companion_chunks_lexical(
+        self,
+        workspace_id: UUID,
+        query_text: str,
+        *,
+        source_type: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        q_low = query_text.strip().lower()
+        rows: list[dict[str, Any]] = []
+        for chunks in self._companion_chunks.values():
+            for ch in chunks:
+                if ch["workspace_id"] != workspace_id:
+                    continue
+                if source_type is not None and ch["source_type"] != source_type:
+                    continue
+                hay = " ".join(
+                    [
+                        str(ch.get("locator") or ""),
+                        str(ch.get("title_or_symbol") or ""),
+                        str(ch.get("content") or ""),
+                    ]
+                )
+                score = self._lex_score(query_text, hay)
+                sym = str(ch.get("title_or_symbol") or "").lower()
+                short = str((ch.get("metadata") or {}).get("symbol_short") or "").lower()
+                if q_low and (sym == q_low or short == q_low):
+                    score += 1.5
+                if score > 0.0:
+                    rows.append({**ch, "score": score})
+        rows.sort(key=lambda r: r["score"], reverse=True)
+        return rows[:limit]
+
+    async def fetch_links_for_search_hits(
+        self,
+        workspace_id: UUID,
+        *,
+        segment_ids: list[UUID],
+        chunk_ids: list[UUID],
+    ) -> tuple[dict[UUID, list[dict[str, Any]]], dict[UUID, float]]:
+        seg_links: dict[UUID, list[dict[str, Any]]] = {}
+        chunk_video_sec: dict[UUID, float] = {}
+        chunk_by_id = {
+            ch["id"]: ch
+            for chunks in self._companion_chunks.values()
+            for ch in chunks
+        }
+        seg_id_set = set(segment_ids)
+        chunk_id_set = set(chunk_ids)
+        for (w_id, _st), links in self._cross_links.items():
+            if w_id != workspace_id:
+                continue
+            for lnk in links:
+                sid = lnk.get("video_segment_id")
+                cid = lnk["companion_chunk_id"]
+                if sid in seg_id_set and cid in chunk_by_id:
+                    ch = chunk_by_id[cid]
+                    seg_links.setdefault(sid, []).append(
+                        {
+                            "video_segment_id": sid,
+                            "companion_chunk_id": cid,
+                            "source_id": ch["source_id"],
+                            "source_type": lnk["source_type"],
+                            "locator": ch["locator"],
+                            "title_or_symbol": ch["title_or_symbol"],
+                            "start_pos": ch["start_pos"],
+                            "end_pos": ch["end_pos"],
+                            "score": lnk["score"],
+                            "matched_terms": lnk["matched_terms"],
+                        }
+                    )
+                if cid in chunk_id_set:
+                    prev = chunk_video_sec.get(cid)
+                    sec = float(lnk["start_sec"])
+                    if prev is None or sec < prev:
+                        chunk_video_sec[cid] = sec
+        return seg_links, chunk_video_sec
+
     async def finalize_job_failed(
         self,
         job_id: UUID,
@@ -832,10 +1048,61 @@ def fake_repo() -> FakeWorkspaceRepository:
     return FakeWorkspaceRepository()
 
 
+class DeterministicTestEncoder:
+    """Fast deterministic query encoder double for unit/API tests."""
+
+    def __init__(self, bge_vec: list[float] | None = None, siglip_vec: list[float] | None = None):
+        rng = np.random.default_rng(7)
+        default_v = rng.normal(size=768).astype(np.float32)
+        default_v /= np.linalg.norm(default_v)
+        self.bge_vec = bge_vec if bge_vec is not None else [float(x) for x in default_v]
+        self.siglip_vec = siglip_vec if siglip_vec is not None else [float(x) for x in default_v]
+        self.calls = 0
+
+    @property
+    def is_ready(self) -> bool:
+        return True
+
+    def encode(self, _query: str, *, need_bge: bool, need_siglip: bool) -> EncodedQuery:
+        self.calls += 1
+        return EncodedQuery(
+            bge_vector=self.bge_vec if need_bge else None,
+            siglip_vector=self.siglip_vec if need_siglip else None,
+            encode_bge_ms=1.2 if need_bge else 0.0,
+            encode_siglip_ms=1.5 if need_siglip else 0.0,
+            cache_hit=False,
+        )
+
+
+class DeterministicTestReranker:
+    """Fast lexical-overlap cross-encoder double for unit/API tests."""
+
+    def score_pairs(self, query: str, passages: Sequence[str]) -> tuple[list[float], float]:
+        q_terms = set(re.findall(r"[A-Za-z0-9_]{2,}", query.lower()))
+        scores: list[float] = []
+        for p in passages:
+            low = p.lower()
+            hits = sum(1 for t in q_terms if t in low)
+            scores.append(float(hits) / max(len(q_terms), 1))
+        return scores, 4.5
+
+
+@pytest.fixture
+def fake_encoder() -> DeterministicTestEncoder:
+    return DeterministicTestEncoder()
+
+
+@pytest.fixture
+def fake_reranker() -> DeterministicTestReranker:
+    return DeterministicTestReranker()
+
+
 @pytest.fixture
 async def client(
     configured_settings: Settings,
     fake_repo: FakeWorkspaceRepository,
+    fake_encoder: DeterministicTestEncoder,
+    fake_reranker: DeterministicTestReranker,
 ) -> AsyncIterator[AsyncClient]:
     async def _record_dispatch(ws_id: UUID, job_id: UUID) -> None:
         fake_repo.dispatched_jobs.append((ws_id, job_id))
@@ -848,6 +1115,8 @@ async def client(
         repository=fake_repo,  # type: ignore[arg-type]
         job_dispatcher=_record_dispatch,
         companion_dispatcher=_record_companion,
+        query_encoder=fake_encoder,
+        reranker=fake_reranker,
     )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
