@@ -46,7 +46,7 @@ async def get_health(
         db_latency_ms=db_latency_ms,
         storage_configured=state.settings.storage_configured,
         r2_configured=state.settings.storage_configured,
-        onnx_ready=False,
+        onnx_ready=state.query_encoder.is_ready,
         cold_start=cold_start,
         version=__version__,
         timestamp=datetime.now(UTC),

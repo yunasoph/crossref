@@ -324,3 +324,92 @@ class CompanionItemResponse(BaseModel):
     page_number: int | None = None
     commit_sha: str | None = None
     chunks: list[CompanionChunkSpanOut] = Field(default_factory=list)
+
+
+RetrievalMode = Literal[
+    "vector_only",
+    "lexical_only",
+    "visual_only",
+    "hybrid_rrf",
+    "hybrid_rrf_rerank",
+]
+SearchScope = Literal["all", "video", "visual", "pdf", "github"]
+
+
+class WorkspaceSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=1000)
+    mode: RetrievalMode = "hybrid_rrf_rerank"
+    scope: SearchScope = "all"
+    top_k: int = Field(default=10, ge=1, le=50)
+    include_xray: bool = True
+
+
+class CandidateXRayOut(BaseModel):
+    dense_rank: int | None = None
+    lexical_rank: int | None = None
+    visual_rank: int | None = None
+    rrf_rank: int | None = None
+    final_rank: int
+    rank_delta_from_vector: int | None = None
+    dense_score: float | None = None
+    lexical_score: float | None = None
+    visual_score: float | None = None
+    rrf_score: float | None = None
+    rerank_score: float | None = None
+    matched_terms: list[str] = Field(default_factory=list)
+
+
+class LinkedCompanionBriefOut(BaseModel):
+    companion_chunk_id: UUID
+    source_id: UUID
+    source_type: Literal["pdf", "github"]
+    locator: str
+    title_or_symbol: str | None = None
+    start_pos: int
+    end_pos: int
+    score: float
+    matched_terms: list[str] = Field(default_factory=list)
+
+
+class SearchResultItemOut(BaseModel):
+    id: UUID
+    modality: Literal["video", "visual", "pdf", "github"]
+    score: float
+    citation_label: str
+    title: str | None = None
+    snippet: str
+    start_sec: float | None = None
+    end_sec: float | None = None
+    linked_video_sec: float | None = None
+    source_id: UUID | None = None
+    locator: str | None = None
+    start_pos: int | None = None
+    end_pos: int | None = None
+    frame_type: str | None = None
+    frame_url: str | None = None
+    preview_image_url: str | None = None
+    linked_companions: list[LinkedCompanionBriefOut] = Field(default_factory=list)
+    xray: CandidateXRayOut | None = None
+
+
+class SearchTelemetryOut(BaseModel):
+    mode: RetrievalMode
+    scope: SearchScope
+    cache_hit: bool
+    encode_bge_ms: float
+    encode_siglip_ms: float
+    db_parallel_fetch_ms: float
+    rrf_fusion_ms: float
+    rerank_ms: float
+    total_ms: float
+    candidate_pool_size: int
+
+
+class WorkspaceSearchResponse(BaseModel):
+    workspace_slug: str
+    query: str
+    mode: RetrievalMode
+    scope: SearchScope
+    total: int
+    results: list[SearchResultItemOut]
+    telemetry: SearchTelemetryOut

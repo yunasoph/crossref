@@ -226,13 +226,15 @@ class S3ObjectStorage:
         return url
 
     def resolve_read_url(self, stored_url: str) -> str:
-        """Return stored_url for public buckets, or a presigned GET URL for private buckets."""
-        if not self._settings.s3_sign_read_urls or not self._settings.storage_configured:
+        """Return a readable HTTP(S) URL for public or private bucket objects."""
+        if not self._settings.storage_configured:
             return stored_url
         key = self._extract_object_key(stored_url)
         if key is None:
             return stored_url
-        return self.create_presigned_get(key)
+        if self._settings.s3_sign_read_urls:
+            return self.create_presigned_get(key)
+        return self.public_url_for_key(key)
 
     def ensure_bucket_exists(self) -> bool:
         """Verify bucket exists, creating it if missing. Returns True if newly created."""

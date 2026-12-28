@@ -14,11 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from backend.config import Settings
-from backend.pipeline.adapters import (
-    GitHubASTAdapter,
-    PDFLayoutAdapter,
-    safe_rmtree,
-)
+from backend.pipeline.adapters.base import safe_rmtree
 from backend.pipeline.audio import (
     AudioChunkSpec,
     ChunkTranscriptResult,
@@ -258,6 +254,9 @@ async def process_companion_source(
     comp_dir = work_dir / f"companion_{source_id.hex[:8]}"
 
     await repository.update_companion_source_status(source_id, status="PROCESSING")
+    from backend.pipeline.adapters.github_adapter import GitHubASTAdapter
+    from backend.pipeline.adapters.pdf_adapter import PDFLayoutAdapter
+
     adapter = (
         PDFLayoutAdapter(settings, storage)
         if source_type == "pdf"

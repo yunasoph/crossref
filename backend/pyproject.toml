@@ -51,6 +51,7 @@ packages = [
     "backend.db",
     "backend.pipeline",
     "backend.pipeline.adapters",
+    "backend.retrieval",
     "backend.storage",
 ]
 
@@ -127,6 +128,12 @@ module = [
     "tree_sitter_go.*",
     "tree_sitter_rust",
     "tree_sitter_rust.*",
+    "onnxruntime",
+    "onnxruntime.*",
+    "tokenizers",
+    "tokenizers.*",
+    "huggingface_hub",
+    "huggingface_hub.*",
 ]
 ignore_missing_imports = true
 follow_untyped_imports = true

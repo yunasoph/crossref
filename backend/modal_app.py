@@ -33,6 +33,16 @@ api_image = (
         "boto3>=1.35.0,<2.0.0",
         "httpx>=0.27.0",
         "numpy>=1.26.0,<3.0.0",
+        "fastembed>=0.4.0",
+    )
+    .run_commands(
+        'python -c "from fastembed import TextEmbedding; '
+        "from fastembed.rerank.cross_encoder import TextCrossEncoder; "
+        "from huggingface_hub import hf_hub_download; "
+        "TextEmbedding('BAAI/bge-base-en-v1.5'); "
+        "TextCrossEncoder('Xenova/ms-marco-MiniLM-L-6-v2'); "
+        "hf_hub_download('Xenova/siglip-base-patch16-384', 'tokenizer.json'); "
+        "hf_hub_download('Xenova/siglip-base-patch16-384', 'onnx/text_model_quantized.onnx')\""
     )
     .add_local_python_source("backend")
 )

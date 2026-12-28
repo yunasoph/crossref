@@ -12,13 +12,20 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from backend.api.deps import (
     CompanionDispatcher,
     JobDispatcher,
+    get_app_settings,
     get_companion_dispatcher,
     get_job_dispatcher,
     get_presigner,
+    get_query_encoder,
     get_repository,
+    get_reranker,
     require_db_configured,
 )
+from backend.config import Settings
 from backend.db.repository import WorkspaceRepository
+from backend.retrieval.encoders import QueryEncoderProtocol
+from backend.retrieval.hybrid import execute_hybrid_search
+from backend.retrieval.reranker import RerankerProtocol
 from backend.schemas import (
     AttachCompanionRequest,
     AttachCompanionResponse,
@@ -33,6 +40,8 @@ from backend.schemas import (
     WorkspaceDetailResponse,
     WorkspaceDriftResponse,
     WorkspaceListResponse,
+    WorkspaceSearchRequest,
+    WorkspaceSearchResponse,
     WorkspaceSummary,
     WorkspaceTimelineResponse,
     WorkspaceTraceResponse,
@@ -353,6 +362,46 @@ async def get_companion_item(
         commit_sha=commit_sha,
         chunks=chunks_out,
     )
+
+
+@router.post("/{slug}/search", response_model=WorkspaceSearchResponse)
+async def search_workspace(
+    slug: str,
+    payload: WorkspaceSearchRequest,
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    storage: S3ObjectStorage = Depends(get_presigner),  # noqa: B008
+    settings: Settings = Depends(get_app_settings),  # noqa: B008
+    encoder: QueryEncoderProtocol = Depends(get_query_encoder),  # noqa: B008
+    reranker: RerankerProtocol = Depends(get_reranker),  # noqa: B008
+) -> WorkspaceSearchResponse:
+    """Multi-modal hybrid search (BGE + FTS + SigLIP) with weighted RRF, rerank, and X-Ray."""
+    lookup_id = getattr(repo, "get_workspace_id_by_slug", None)
+    if callable(lookup_id):
+        ws_id = await lookup_id(slug)
+    else:
+        ws = await repo.get_workspace_by_slug(slug)
+        ws_id = ws["id"] if ws is not None else None
+    if ws_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{slug}' was not found.",
+        )
+
+    response_payload = await execute_hybrid_search(
+        workspace_id=ws_id,
+        workspace_slug=slug,
+        query=payload.query.strip(),
+        mode=payload.mode,
+        scope=payload.scope,
+        top_k=payload.top_k,
+        include_xray=payload.include_xray,
+        repository=repo,
+        settings=settings,
+        storage=storage,
+        encoder=encoder,
+        reranker=reranker,
+    )
+    return WorkspaceSearchResponse.model_validate(response_payload)
 
 
 @router.post(

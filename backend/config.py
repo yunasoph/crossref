@@ -87,6 +87,16 @@ class Settings(BaseSettings):
     vlm_model_name: str = "Qwen/Qwen2.5-VL-7B-Instruct"
     siglip_model_name: str = "google/siglip-base-patch16-384"
 
+    # Hybrid Search & Retrieval X-Ray (Phase 5)
+    siglip_onnx_model_name: str = "Xenova/siglip-base-patch16-384"
+    reranker_onnx_model_name: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    query_cache_maxsize: int = 256
+    rrf_k: int = 60
+    rrf_weight_dense: float = 1.0
+    rrf_weight_lexical: float = 0.9
+    rrf_weight_siglip: float = 1.1
+    rerank_top_n: int = 15
+
     @model_validator(mode="after")
     def _strip_string_fields(self) -> Settings:
         for field_name in type(self).model_fields:
