@@ -42,7 +42,10 @@ api_image = (
         "TextEmbedding('BAAI/bge-base-en-v1.5'); "
         "TextCrossEncoder('Xenova/ms-marco-MiniLM-L-6-v2'); "
         "hf_hub_download('Xenova/siglip-base-patch16-384', 'tokenizer.json'); "
-        "hf_hub_download('Xenova/siglip-base-patch16-384', 'onnx/text_model_quantized.onnx')\""
+        "hf_hub_download('Xenova/siglip-base-patch16-384', 'onnx/text_model_quantized.onnx'); "
+        "hf_hub_download('Xenova/nli-deberta-v3-small', 'config.json'); "
+        "hf_hub_download('Xenova/nli-deberta-v3-small', 'tokenizer.json'); "
+        "hf_hub_download('Xenova/nli-deberta-v3-small', 'onnx/model_quantized.onnx')\""
     )
     .add_local_python_source("backend")
 )

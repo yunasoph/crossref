@@ -9,7 +9,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend import __version__
+from backend.api import copilot
 from backend.api.deps import AppRuntimeState, CompanionDispatcher, JobDispatcher
+from backend.api.rate_limit import SlidingWindowIpRateLimiter
 from backend.api.routes import health, jobs, uploads, workspaces
 from backend.config import Settings, get_settings
 from backend.db.pool import DatabasePoolManager, ensure_windows_selector_event_loop
@@ -19,6 +21,7 @@ from backend.pipeline.orchestrator import (
     build_default_dispatcher,
 )
 from backend.retrieval.encoders import OnnxQueryEncoderService, QueryEncoderProtocol
+from backend.retrieval.nli_verifier import NliVerifierProtocol, OnnxDebertaNliVerifier
 from backend.retrieval.reranker import OnnxCrossEncoderReranker, RerankerProtocol
 from backend.storage.s3 import S3ObjectStorage
 
@@ -34,6 +37,9 @@ def create_app(
     companion_dispatcher: CompanionDispatcher | None = None,
     query_encoder: QueryEncoderProtocol | None = None,
     reranker: RerankerProtocol | None = None,
+    nli_verifier: NliVerifierProtocol | None = None,
+    copilot_llm: copilot.CopilotLLMProtocol | None = None,
+    rate_limiter: SlidingWindowIpRateLimiter | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -60,6 +66,14 @@ def create_app(
         model_name=resolved_settings.reranker_onnx_model_name,
         hf_token=resolved_settings.hf_token,
     )
+    resolved_nli: NliVerifierProtocol = nli_verifier or OnnxDebertaNliVerifier(
+        model_name=resolved_settings.nli_onnx_model_name,
+        hf_token=resolved_settings.hf_token,
+    )
+    resolved_llm: copilot.CopilotLLMProtocol = copilot_llm or copilot.GroqStreamingChatClient(
+        resolved_settings
+    )
+    resolved_rate_limiter = rate_limiter or SlidingWindowIpRateLimiter()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -85,6 +99,9 @@ def create_app(
         dispatch_companion=resolved_companion_dispatcher,
         query_encoder=resolved_encoder,
         reranker=resolved_reranker,
+        nli_verifier=resolved_nli,
+        copilot_llm=resolved_llm,
+        rate_limiter=resolved_rate_limiter,
     )
 
     application.add_middleware(
@@ -98,6 +115,7 @@ def create_app(
     application.include_router(health.router, prefix="/api/v1")
     application.include_router(uploads.router, prefix="/api/v1")
     application.include_router(workspaces.router, prefix="/api/v1")
+    application.include_router(copilot.router, prefix="/api/v1")
     application.include_router(jobs.router, prefix="/api/v1")
 
     return application

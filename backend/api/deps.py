@@ -8,9 +8,11 @@ from uuid import UUID
 
 from fastapi import HTTPException, Request, status
 
+from backend.api.rate_limit import SlidingWindowIpRateLimiter
 from backend.config import Settings
 from backend.db.repository import WorkspaceRepository
 from backend.retrieval.encoders import QueryEncoderProtocol
+from backend.retrieval.nli_verifier import NliVerifierProtocol
 from backend.retrieval.reranker import RerankerProtocol
 from backend.storage.s3 import S3ObjectStorage
 
@@ -29,6 +31,9 @@ class AppRuntimeState:
     dispatch_companion: CompanionDispatcher
     query_encoder: QueryEncoderProtocol
     reranker: RerankerProtocol
+    nli_verifier: NliVerifierProtocol
+    copilot_llm: object
+    rate_limiter: SlidingWindowIpRateLimiter
     first_health_check_pending: bool = True
 
     def consume_cold_start_flag(self) -> bool:
@@ -70,6 +75,18 @@ def get_query_encoder(request: Request) -> QueryEncoderProtocol:
 
 def get_reranker(request: Request) -> RerankerProtocol:
     return get_runtime_state(request).reranker
+
+
+def get_nli_verifier(request: Request) -> NliVerifierProtocol:
+    return get_runtime_state(request).nli_verifier
+
+
+def get_copilot_llm(request: Request) -> object:
+    return get_runtime_state(request).copilot_llm
+
+
+def get_rate_limiter(request: Request) -> SlidingWindowIpRateLimiter:
+    return get_runtime_state(request).rate_limiter
 
 
 def require_db_configured(request: Request) -> None:
