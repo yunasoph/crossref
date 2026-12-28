@@ -67,6 +67,13 @@ class FakeWorkspaceRepository:
             )
         return summaries
 
+    async def get_workspace_id_by_slug(self, slug: str) -> UUID | None:
+        ws = self._workspaces.get(slug)
+        if ws is None:
+            return None
+        ws_id: UUID = ws["id"]
+        return ws_id
+
     async def get_workspace_by_slug(self, slug: str) -> dict[str, Any] | None:
         return self._workspaces.get(slug)
 

@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -52,10 +53,31 @@ def _normalize_cache_key(query: str) -> str:
     return " ".join(query.strip().split()).lower()
 
 
-def _configure_hf_token(token: str) -> None:
+def _configure_hf_token(token: str) -> str | None:
     cleaned = token.strip()
     if cleaned and cleaned not in _HF_PLACEHOLDERS:
         os.environ.setdefault("HF_TOKEN", cleaned)
+        return cleaned
+    return None
+
+
+def _is_hf_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "401" in msg or "unauthorized" in msg or "invalid username or password" in msg
+
+
+def run_with_hf_401_fallback[T](loader: Callable[[str | bool | None], T], hf_token: str) -> T:
+    """Invoke a HuggingFace loader and retry anonymously if a configured token returns 401."""
+    token_arg = _configure_hf_token(hf_token)
+    try:
+        return loader(token_arg)
+    except Exception as exc:
+        if not _is_hf_auth_error(exc):
+            raise
+        os.environ.pop("HF_TOKEN", None)
+        os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
+        os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+        return loader(False)
 
 
 class SiglipOnnxTextEncoder:
@@ -82,13 +104,27 @@ class SiglipOnnxTextEncoder:
             if self._tokenizer is not None and self._session is not None:
                 return self._tokenizer, self._session
 
-            _configure_hf_token(self._hf_token)
             import onnxruntime as ort
             from huggingface_hub import hf_hub_download
             from tokenizers import Tokenizer
 
-            tok_path = hf_hub_download(repo_id=self._model_name, filename="tokenizer.json")
-            model_path = hf_hub_download(repo_id=self._model_name, filename=self._onnx_filename)
+            def _download_siglip_files(tok: str | bool | None) -> tuple[str, str]:
+                t_path = hf_hub_download(
+                    repo_id=self._model_name,
+                    filename="tokenizer.json",
+                    token=tok,
+                )
+                m_path = hf_hub_download(
+                    repo_id=self._model_name,
+                    filename=self._onnx_filename,
+                    token=tok,
+                )
+                return t_path, m_path
+
+            tok_path, model_path = run_with_hf_401_fallback(
+                _download_siglip_files,
+                self._hf_token,
+            )
 
             tokenizer = Tokenizer.from_file(tok_path)
             session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
@@ -167,10 +203,12 @@ class OnnxQueryEncoderService:
 
     def _get_bge_model(self) -> object:
         if self._bge_model is None:
-            _configure_hf_token(self._hf_token)
             from fastembed import TextEmbedding
 
-            self._bge_model = TextEmbedding(model_name=self._bge_model_name)
+            def _load_bge(_tok: str | bool | None) -> object:
+                return TextEmbedding(model_name=self._bge_model_name)
+
+            self._bge_model = run_with_hf_401_fallback(_load_bge, self._hf_token)
             self.models_loaded = True
         return self._bge_model
 

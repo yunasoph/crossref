@@ -12,9 +12,6 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-import imagehash
-from PIL import Image
-
 from backend.config import Settings
 from backend.pipeline.audio import resolve_ffmpeg_binary
 from backend.storage.r2 import R2Presigner
@@ -343,6 +340,9 @@ def deduplicate_and_cap_keyframes(
         return []
 
     ordered = sorted(candidates, key=lambda c: c.timestamp_sec)
+    import imagehash
+    from PIL import Image
+
     unique: list[tuple[CandidateFrame, imagehash.ImageHash]] = []
 
     for cand in ordered:
@@ -386,6 +386,8 @@ def compress_keyframe_webp(
     quality: int = 80,
 ) -> Path:
     """Convert and downscale a candidate image into a compact WebP keyframe."""
+    from PIL import Image
+
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(source_path) as img:
         rgb = img.convert("RGB")

@@ -10,7 +10,7 @@ import pytest
 from httpx import AsyncClient
 
 from backend.pipeline.embedder import BGE_EMBEDDING_DIM, format_pgvector
-from backend.retrieval.encoders import OnnxQueryEncoderService
+from backend.retrieval.encoders import OnnxQueryEncoderService, run_with_hf_401_fallback
 from backend.retrieval.hybrid import compute_weighted_rrf, extract_query_terms
 from backend.tests.conftest import (
     DeterministicTestEncoder,
@@ -326,3 +326,27 @@ async def test_multimodal_search_modes_scopes_and_xray(
         json={"query": "token"},
     )
     assert missing.status_code == 404
+
+
+def test_hf_401_fallback_strips_invalid_token_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    monkeypatch.setenv("HF_TOKEN", "hf_stale_invalid_token")
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "hf_stale_invalid_token")
+    monkeypatch.delenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", raising=False)
+    attempts: list[str | bool | None] = []
+
+    def _flaky_loader(token: str | bool | None) -> str:
+        attempts.append(token)
+        if len(attempts) == 1:
+            raise RuntimeError("401 Client Error: Unauthorized for url: https://huggingface.co/...")
+        return "loaded-anonymously"
+
+    result = run_with_hf_401_fallback(_flaky_loader, "hf_stale_invalid_token")
+    assert result == "loaded-anonymously"
+    assert attempts == ["hf_stale_invalid_token", False]
+    assert "HF_TOKEN" not in os.environ
+    assert "HUGGING_FACE_HUB_TOKEN" not in os.environ
+    assert os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN") == "1"

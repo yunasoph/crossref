@@ -8,7 +8,7 @@ import time
 from collections.abc import Sequence
 from typing import Protocol
 
-from backend.retrieval.encoders import _configure_hf_token
+from backend.retrieval.encoders import run_with_hf_401_fallback
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
@@ -34,10 +34,12 @@ class OnnxCrossEncoderReranker:
     def _get_model(self) -> object:
         with self._lock:
             if self._model is None:
-                _configure_hf_token(self._hf_token)
                 from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-                self._model = TextCrossEncoder(model_name=self._model_name)
+                def _load_reranker(_tok: str | bool | None) -> object:
+                    return TextCrossEncoder(model_name=self._model_name)
+
+                self._model = run_with_hf_401_fallback(_load_reranker, self._hf_token)
             return self._model
 
     def score_pairs(self, query: str, passages: Sequence[str]) -> tuple[list[float], float]:

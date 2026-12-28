@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from datetime import datetime
@@ -174,6 +175,20 @@ class WorkspaceRepository:
                 }
             )
         return results
+
+    async def get_workspace_id_by_slug(self, slug: str) -> UUID | None:
+        """Lightweight single-query lookup returning only the workspace UUID."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id FROM workspaces WHERE slug = %s;",
+                    (slug,),
+                )
+                row = await cur.fetchone()
+        if row is None:
+            return None
+        ws_id: UUID = row["id"]
+        return ws_id
 
     async def get_workspace_by_slug(self, slug: str) -> dict[str, Any] | None:
         """Fetch full workspace detail including companions, chapters, and latest job."""
@@ -1641,9 +1656,10 @@ class WorkspaceRepository:
         if not segment_ids and not chunk_ids:
             return seg_links, chunk_video_sec
 
-        async with self._pool.connection() as conn:
-            async with conn.cursor() as cur:
-                if segment_ids:
+        async def _fetch_seg_links() -> dict[UUID, list[dict[str, Any]]]:
+            out: dict[UUID, list[dict[str, Any]]] = {}
+            async with self._pool.connection() as conn:
+                async with conn.cursor() as cur:
                     await cur.execute(
                         """
                         SELECT
@@ -1668,9 +1684,13 @@ class WorkspaceRepository:
                     for row in await cur.fetchall():
                         sid = row["video_segment_id"]
                         if sid is not None:
-                            seg_links.setdefault(sid, []).append(dict(row))
+                            out.setdefault(sid, []).append(dict(row))
+            return out
 
-                if chunk_ids:
+        async def _fetch_chunk_secs() -> dict[UUID, float]:
+            out: dict[UUID, float] = {}
+            async with self._pool.connection() as conn:
+                async with conn.cursor() as cur:
                     await cur.execute(
                         """
                         SELECT
@@ -1684,7 +1704,18 @@ class WorkspaceRepository:
                         (workspace_id, chunk_ids),
                     )
                     for row in await cur.fetchall():
-                        chunk_video_sec[row["companion_chunk_id"]] = float(row["earliest_sec"])
+                        out[row["companion_chunk_id"]] = float(row["earliest_sec"])
+            return out
+
+        if segment_ids and chunk_ids:
+            seg_links, chunk_video_sec = await asyncio.gather(
+                _fetch_seg_links(),
+                _fetch_chunk_secs(),
+            )
+        elif segment_ids:
+            seg_links = await _fetch_seg_links()
+        else:
+            chunk_video_sec = await _fetch_chunk_secs()
 
         return seg_links, chunk_video_sec
 

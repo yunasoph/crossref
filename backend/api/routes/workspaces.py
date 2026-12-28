@@ -375,15 +375,20 @@ async def search_workspace(
     reranker: RerankerProtocol = Depends(get_reranker),  # noqa: B008
 ) -> WorkspaceSearchResponse:
     """Multi-modal hybrid search (BGE + FTS + SigLIP) with weighted RRF, rerank, and X-Ray."""
-    ws = await repo.get_workspace_by_slug(slug)
-    if ws is None:
+    lookup_id = getattr(repo, "get_workspace_id_by_slug", None)
+    if callable(lookup_id):
+        ws_id = await lookup_id(slug)
+    else:
+        ws = await repo.get_workspace_by_slug(slug)
+        ws_id = ws["id"] if ws is not None else None
+    if ws_id is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Workspace '{slug}' was not found.",
         )
 
     response_payload = await execute_hybrid_search(
-        workspace_id=ws["id"],
+        workspace_id=ws_id,
         workspace_slug=slug,
         query=payload.query.strip(),
         mode=payload.mode,
