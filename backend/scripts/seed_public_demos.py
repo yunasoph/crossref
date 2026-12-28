@@ -31,7 +31,7 @@ from backend.config import Settings, get_settings
 from backend.db.pool import DatabasePoolManager, create_selector_event_loop
 from backend.db.repository import WorkspaceRepository
 from backend.pipeline.embedder import format_pgvector
-from backend.pipeline.linker import build_cross_modal_links
+from backend.pipeline.linker import align_modality, build_companion_heatmap_colors
 from backend.retrieval.encoders import EncodedQuery
 from backend.retrieval.nli_verifier import (
     AnswerVerificationResult,
@@ -1252,6 +1252,7 @@ async def _seed_single_workspace(
         frames_for_link.append(
             {
                 "id": fid,
+                "frame_type": f["frame_type"],
                 "timestamp_sec": f["timestamp_sec"],
                 "caption": f["caption"],
                 "ocr_text": f["ocr_text"],
@@ -1335,13 +1336,21 @@ async def _seed_single_workspace(
             )
         doc.close()
         await repo.save_companion_chunks(ws_id, source_id, chunk_rows)
-        links, color_map = build_cross_modal_links(
+        links = align_modality(
             source_type="pdf",
-            segments=seg_records_for_link,
-            frames=frames_for_link,
-            chunks=chunks_for_link,
-            existing_color_map=spec["heatmap_color_map"],
+            video_segments=seg_records_for_link,
+            visual_frames=frames_for_link,
+            companion_chunks=chunks_for_link,
+            min_primary_score=0.10,
         )
+        color_map = {
+            **spec["heatmap_color_map"],
+            **build_companion_heatmap_colors(
+                "pdf",
+                links,
+                {c["id"]: c for c in chunks_for_link},
+            ),
+        }
         await repo.save_cross_modal_links(ws_id, "pdf", links, color_map)
         await repo.update_companion_source_status(source_id, status="READY", metadata={"pages": len(pages)})
         companion_chunks_count = len(chunk_rows)
@@ -1413,13 +1422,21 @@ async def _seed_single_workspace(
                     }
                 )
             await repo.save_companion_chunks(ws_id, source_id, chunk_rows)
-            links, color_map = build_cross_modal_links(
+            links = align_modality(
                 source_type="github",
-                segments=seg_records_for_link,
-                frames=frames_for_link,
-                chunks=chunks_for_link,
-                existing_color_map=spec["heatmap_color_map"],
+                video_segments=seg_records_for_link,
+                visual_frames=frames_for_link,
+                companion_chunks=chunks_for_link,
+                min_primary_score=0.10,
             )
+            color_map = {
+                **spec["heatmap_color_map"],
+                **build_companion_heatmap_colors(
+                    "github",
+                    links,
+                    {c["id"]: c for c in chunks_for_link},
+                ),
+            }
             await repo.save_cross_modal_links(ws_id, "github", links, color_map)
 
             drift_rows = [
