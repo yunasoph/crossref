@@ -43,6 +43,9 @@ class FakeWorkspaceRepository:
         self._companion_chunks: dict[UUID, list[dict[str, Any]]] = {}
         self._cross_links: dict[tuple[UUID, str], list[dict[str, Any]]] = {}
         self._drift_events: dict[UUID, list[dict[str, Any]]] = {}
+        self._users: dict[str, dict[str, Any]] = {}
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._eval_runs: list[dict[str, Any]] = []
         self.dispatched_jobs: list[tuple[UUID, UUID]] = []
         self.dispatched_companions: list[tuple[UUID, UUID, UUID]] = []
 
@@ -51,9 +54,26 @@ class FakeWorkspaceRepository:
             raise ConnectionError("Simulated Neon timeout")
         return True, self.pgvector_installed, 12.4
 
-    async def list_workspaces(self, limit: int = 50) -> list[dict[str, Any]]:
-        items = list(self._workspaces.values())
-        items.sort(key=lambda w: (w["is_public_demo"], w["created_at"]), reverse=True)
+    async def list_workspaces(
+        self,
+        limit: int = 50,
+        viewer_user_id: UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        items = [
+            w
+            for w in self._workspaces.values()
+            if w["is_public_demo"]
+            or w.get("owner_user_id") is None
+            or (viewer_user_id is not None and w.get("owner_user_id") == viewer_user_id)
+        ]
+        items.sort(
+            key=lambda w: (
+                1 if (viewer_user_id is not None and w.get("owner_user_id") == viewer_user_id) else 0,
+                1 if w["is_public_demo"] else 0,
+                w["created_at"],
+            ),
+            reverse=True,
+        )
         summaries: list[dict[str, Any]] = []
         for ws in items[:limit]:
             companion_types = sorted({c["source_type"] for c in ws["companions"]})
@@ -64,6 +84,7 @@ class FakeWorkspaceRepository:
                     "title": ws["title"],
                     "description": ws["description"],
                     "is_public_demo": ws["is_public_demo"],
+                    "owner_user_id": ws.get("owner_user_id"),
                     "video_source_type": ws["video_source_type"],
                     "video_url": ws["video_url"],
                     "video_duration_sec": ws["video_duration_sec"],
@@ -75,6 +96,16 @@ class FakeWorkspaceRepository:
                 }
             )
         return summaries
+
+    async def get_workspace_access(self, slug: str) -> dict[str, Any] | None:
+        ws = self._workspaces.get(slug)
+        if ws is None:
+            return None
+        return {
+            "id": ws["id"],
+            "is_public_demo": bool(ws["is_public_demo"]),
+            "owner_user_id": ws.get("owner_user_id"),
+        }
 
     async def get_workspace_id_by_slug(self, slug: str) -> UUID | None:
         ws = self._workspaces.get(slug)
@@ -104,6 +135,8 @@ class FakeWorkspaceRepository:
         video_source_type: str,
         video_url: str,
         companions: list[dict[str, str]],
+        owner_user_id: UUID | None = None,
+        is_public_demo: bool = False,
     ) -> tuple[dict[str, Any], UUID]:
         now = datetime.now(UTC)
         base_slug = slugify(requested_slug or title)
@@ -153,7 +186,8 @@ class FakeWorkspaceRepository:
             "slug": slug,
             "title": title,
             "description": description,
-            "is_public_demo": False,
+            "is_public_demo": bool(is_public_demo),
+            "owner_user_id": owner_user_id,
             "video_source_type": video_source_type,
             "video_url": video_url,
             "video_duration_sec": None,
@@ -1018,6 +1052,127 @@ class FakeWorkspaceRepository:
             },
             "spans": spans,
         }
+
+    async def delete_workspace(self, workspace_id: UUID) -> None:
+        slug_to_del = None
+        for slug, ws in self._workspaces.items():
+            if ws["id"] == workspace_id:
+                slug_to_del = slug
+                break
+        if slug_to_del is not None:
+            self._workspaces.pop(slug_to_del, None)
+        self._segments.pop(workspace_id, None)
+        self._chapters.pop(workspace_id, None)
+        self._frames.pop(workspace_id, None)
+        self._companion_chunks.pop(workspace_id, None)
+        self._drift_events.pop(workspace_id, None)
+        for key in [k for k in self._cross_links if k[0] == workspace_id]:
+            self._cross_links.pop(key, None)
+
+    async def create_user(
+        self,
+        *,
+        email: str,
+        display_name: str,
+        password_hash: str,
+    ) -> dict[str, Any]:
+        if email in self._users:
+            raise ValueError("An account with this email already exists.")
+        user = {
+            "id": uuid4(),
+            "email": email,
+            "display_name": display_name,
+            "password_hash": password_hash,
+            "created_at": datetime.now(UTC),
+        }
+        self._users[email] = user
+        return dict(user)
+
+    async def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        user = self._users.get(email)
+        return dict(user) if user is not None else None
+
+    async def create_user_session(
+        self,
+        *,
+        user_id: UUID,
+        token_hash: str,
+        expires_at: datetime,
+    ) -> None:
+        self._sessions[token_hash] = {"user_id": user_id, "expires_at": expires_at}
+
+    async def get_user_by_session_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        sess = self._sessions.get(token_hash)
+        if sess is None or sess["expires_at"] <= datetime.now(UTC):
+            return None
+        for user in self._users.values():
+            if user["id"] == sess["user_id"]:
+                return {
+                    "id": user["id"],
+                    "email": user["email"],
+                    "display_name": user["display_name"],
+                    "created_at": user["created_at"],
+                }
+        return None
+
+    async def delete_user_session(self, token_hash: str) -> None:
+        self._sessions.pop(token_hash, None)
+
+    async def insert_eval_run(
+        self,
+        *,
+        run_label: str,
+        retrieval_mode: str,
+        dataset_size: int,
+        recall_at_5: float,
+        visual_recall_at_5: float | None,
+        mrr_at_10: float,
+        p95_latency_ms: float,
+        copilot_block1_faithfulness: float | None = None,
+        avg_cost_per_hour_usd: float | None = None,
+    ) -> dict[str, Any]:
+        row = {
+            "id": uuid4(),
+            "run_label": run_label,
+            "retrieval_mode": retrieval_mode,
+            "dataset_size": dataset_size,
+            "recall_at_5": recall_at_5,
+            "visual_recall_at_5": visual_recall_at_5,
+            "mrr_at_10": mrr_at_10,
+            "p95_latency_ms": p95_latency_ms,
+            "copilot_block1_faithfulness": copilot_block1_faithfulness,
+            "avg_cost_per_hour_usd": avg_cost_per_hour_usd,
+            "created_at": datetime.now(UTC),
+        }
+        self._eval_runs.append(row)
+        return dict(row)
+
+    async def update_eval_run_copilot_faithfulness(
+        self,
+        run_label: str,
+        faithfulness: float,
+    ) -> None:
+        for row in self._eval_runs:
+            if row["run_label"] == run_label and row["retrieval_mode"] == "hybrid_rrf_rerank":
+                row["copilot_block1_faithfulness"] = faithfulness
+
+    async def list_latest_eval_runs(self, run_label: str | None = None) -> list[dict[str, Any]]:
+        if not self._eval_runs:
+            return []
+        target = run_label
+        if not target:
+            latest = max(self._eval_runs, key=lambda r: r["created_at"])
+            target = str(latest["run_label"])
+        order = {
+            "vector_only": 1,
+            "lexical_only": 2,
+            "visual_only": 3,
+            "hybrid_rrf": 4,
+            "hybrid_rrf_rerank": 5,
+        }
+        rows = [dict(r) for r in self._eval_runs if r["run_label"] == target]
+        rows.sort(key=lambda r: order.get(str(r["retrieval_mode"]), 6))
+        return rows
 
 
 @pytest.fixture

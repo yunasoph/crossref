@@ -12,7 +12,7 @@ from backend import __version__
 from backend.api import copilot
 from backend.api.deps import AppRuntimeState, CompanionDispatcher, JobDispatcher
 from backend.api.rate_limit import SlidingWindowIpRateLimiter
-from backend.api.routes import health, jobs, uploads, workspaces
+from backend.api.routes import auth, evals, health, jobs, uploads, workspaces
 from backend.config import Settings, get_settings
 from backend.db.pool import DatabasePoolManager, ensure_windows_selector_event_loop
 from backend.db.repository import WorkspaceRepository
@@ -107,12 +107,15 @@ def create_app(
     application.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_origin_list,
+        allow_origin_regex=resolved_settings.cors_origin_regex or None,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
     application.include_router(health.router, prefix="/api/v1")
+    application.include_router(auth.router, prefix="/api/v1")
+    application.include_router(evals.router, prefix="/api/v1")
     application.include_router(uploads.router, prefix="/api/v1")
     application.include_router(workspaces.router, prefix="/api/v1")
     application.include_router(copilot.router, prefix="/api/v1")

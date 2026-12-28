@@ -653,6 +653,7 @@ async def attach_companion_job(
 
 @app.function(
     image=api_image,
+    region="ap-southeast",
     scaledown_window=60,
     secrets=_SECRETS,
 )

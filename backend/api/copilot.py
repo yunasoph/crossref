@@ -14,9 +14,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
 from backend.api.deps import (
+    ensure_workspace_readable,
     get_app_settings,
     get_copilot_llm,
     get_nli_verifier,
+    get_optional_current_user,
     get_presigner,
     get_query_encoder,
     get_rate_limiter,
@@ -410,19 +412,11 @@ async def ask_workspace_copilot(
     nli_verifier: NliVerifierProtocol = Depends(get_nli_verifier),  # noqa: B008
     llm: CopilotLLMProtocol = Depends(get_copilot_llm),  # noqa: B008
     rate_limiter: SlidingWindowIpRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    current_user: dict[str, Any] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> StreamingResponse:
     """Two-Part SSE Copilot: evidence -> source_token -> verification -> deep_dive_token."""
-    lookup_id = getattr(repo, "get_workspace_id_by_slug", None)
-    if callable(lookup_id):
-        ws_id = await lookup_id(slug)
-    else:
-        ws = await repo.get_workspace_by_slug(slug)
-        ws_id = ws["id"] if ws is not None else None
-    if ws_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workspace '{slug}' was not found.",
-        )
+    access = await ensure_workspace_readable(repo, slug, current_user)
+    ws_id = access["id"]
 
     if not llm.is_configured:
         raise HTTPException(
@@ -430,11 +424,13 @@ async def ask_workspace_copilot(
             detail="GROQ_API_KEY is not configured on this server.",
         )
 
+    is_signed_in = current_user is not None
     decision = rate_limiter.enforce(
         request,
         bucket="copilot_ask",
-        limit=settings.rate_limit_copilot_per_day,
+        limit=settings.rate_limit_copilot_per_day * (3 if is_signed_in else 1),
         enabled=settings.rate_limit_enabled,
+        subject_key=f"user:{current_user['id']}" if is_signed_in else None,
     )
 
     question = payload.question.strip()
