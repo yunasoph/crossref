@@ -56,57 +56,101 @@ COPILOT_PROMPTS: list[dict[str, Any]] = [
 ]
 
 
-async def _consume_verification(client: httpx.AsyncClient, base: str, prompt: dict[str, Any]) -> dict[str, Any]:
-    verification: dict[str, Any] = {}
-    async with client.stream(
-        "POST",
-        f"{base}/api/v1/workspaces/{prompt['slug']}/ask",
-        json={
-            "question": prompt["q"],
-            "mode": "hybrid_rrf_rerank",
-            "top_k": 6,
-            "include_deep_dive": False,
-        },
-        headers={"Accept": "text/event-stream"},
-    ) as resp:
-        if resp.status_code != 200:
-            body = (await resp.aread()).decode("utf-8", errors="replace")
-            raise RuntimeError(f"Ask failed ({resp.status_code}) on {prompt['id']}: {body[:200]}")
-        cur_event = ""
-        async for line in resp.aiter_lines():
-            if line.startswith("event:"):
-                cur_event = line[6:].strip()
-            elif line.startswith("data:") and cur_event == "verification":
-                verification = json.loads(line[5:].strip())
-    return verification
+async def _consume_verification(
+    client: httpx.AsyncClient,
+    base: str,
+    prompt: dict[str, Any],
+    headers: dict[str, str],
+) -> dict[str, Any]:
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        verification: dict[str, Any] = {}
+        try:
+            async with client.stream(
+                "POST",
+                f"{base}/api/v1/workspaces/{prompt['slug']}/ask",
+                json={
+                    "question": prompt["q"],
+                    "mode": "hybrid_rrf_rerank",
+                    "top_k": 6,
+                    "include_deep_dive": False,
+                },
+                headers={**headers, "Accept": "text/event-stream"},
+            ) as resp:
+                if resp.status_code != 200:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"Ask failed ({resp.status_code}) on {prompt['id']}: {body[:200]}"
+                    )
+                cur_event = ""
+                async for line in resp.aiter_lines():
+                    if line.startswith("event:"):
+                        cur_event = line[6:].strip()
+                    elif line.startswith("data:") and cur_event == "verification":
+                        verification = json.loads(line[5:].strip())
+            if verification:
+                return verification
+            raise httpx.RemoteProtocolError("Missing verification SSE frame")
+        except (httpx.RemoteProtocolError, httpx.ReadTimeout, httpx.ConnectError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                await asyncio.sleep(1.2 * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 async def run_copilot_eval(base_url: str, *, run_label: str | None, persist: bool) -> dict[str, Any]:
+    import secrets
+
     base = base_url.rstrip("/")
     grounded_scores: list[float] = []
     trap_abstained = 0
     trap_total = 0
     details: list[dict[str, Any]] = []
+    temp_email = f"eval-{secrets.token_hex(6)}@example.invalid"
+    temp_password = secrets.token_urlsafe(18)
+    auth_headers: dict[str, str] = {}
+    created_temp_user = False
 
     async with httpx.AsyncClient(timeout=60.0) as client:
-        for p in COPILOT_PROMPTS:
-            ver = await _consume_verification(client, base, p)
-            score = float(ver.get("faithfulness_score") or 0.0)
-            abstained = bool(ver.get("abstained"))
-            if p["trap"]:
-                trap_total += 1
-                if abstained:
-                    trap_abstained += 1
-            else:
-                grounded_scores.append(score)
-            details.append({"id": p["id"], "trap": p["trap"], "abstained": abstained, "faithfulness": score})
-            print(f"{p['id']} | trap={str(p['trap']):5s} | abstained={str(abstained):5s} | score={score:.4f}")
+        # Use a temporary account so signed-in quota (60/day) covers all 30 prompts in one run.
+        signup_res = await client.post(
+            f"{base}/api/v1/auth/signup",
+            json={
+                "email": temp_email,
+                "display_name": "Eval Runner",
+                "password": temp_password,
+            },
+        )
+        if signup_res.status_code == 201:
+            created_temp_user = True
+            token = signup_res.json()["token"]
+            auth_headers = {"Authorization": f"Bearer {token}"}
+
+        try:
+            for p in COPILOT_PROMPTS:
+                ver = await _consume_verification(client, base, p, auth_headers)
+                score = float(ver.get("faithfulness_score") or 0.0)
+                abstained = bool(ver.get("abstained"))
+                if p["trap"]:
+                    trap_total += 1
+                    if abstained:
+                        trap_abstained += 1
+                else:
+                    grounded_scores.append(score)
+                details.append({"id": p["id"], "trap": p["trap"], "abstained": abstained, "faithfulness": score})
+                print(f"{p['id']} | trap={str(p['trap']):5s} | abstained={str(abstained):5s} | score={score:.4f}")
+        finally:
+            if created_temp_user and auth_headers:
+                await client.post(f"{base}/api/v1/auth/logout", headers=auth_headers)
 
     mean_faithfulness = round(sum(grounded_scores) / max(len(grounded_scores), 1), 4)
     trap_rate = round(trap_abstained / max(trap_total, 1), 4)
     print(f"\nGrounded Part-1 Faithfulness: {mean_faithfulness:.2%} | Trap Abstention: {trap_rate:.0%} ({trap_abstained}/{trap_total})")
 
-    if persist and run_label:
+    if persist:
         from backend.config import get_settings
         from backend.db.pool import DatabasePoolManager
         from backend.db.repository import WorkspaceRepository
@@ -116,7 +160,12 @@ async def run_copilot_eval(base_url: str, *, run_label: str | None, persist: boo
         await pool.open(settings.database_url)
         repo = WorkspaceRepository(pool)
         try:
-            await repo.update_eval_run_copilot_faithfulness(run_label, mean_faithfulness)
+            if run_label:
+                await repo.update_eval_run_copilot_faithfulness(run_label, mean_faithfulness)
+            if created_temp_user:
+                async with pool.connection() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("DELETE FROM users WHERE email = %s;", (temp_email,))
         finally:
             await pool.close()
 

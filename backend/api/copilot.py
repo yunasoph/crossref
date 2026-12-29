@@ -296,6 +296,8 @@ def _build_part1_messages(
     evidence_results: Sequence[Mapping[str, Any]],
     drift_notes: Sequence[Mapping[str, Any]],
     current_video_sec: float | None,
+    *,
+    workspace_title: str = "",
 ) -> list[dict[str, str]]:
     """Build strict citation-locked system/user prompt for Part 1 (Verified Source Answer)."""
     source_blocks: list[str] = []
@@ -344,8 +346,11 @@ def _build_part1_messages(
         "1. Every factual sentence MUST end with one or more exact inline citations copied "
         f"verbatim from: {valid_list_str}.\n"
         "2. Do NOT invent, modify, or shorten citation tags. Copy them character-for-character.\n"
-        "3. State only facts directly supported by the cited evidence block so a strict NLI "
-        "entailment verifier confirms every sentence.\n"
+        "3. State only facts directly supported by the cited evidence block so a strict "
+        "sentence-by-sentence NLI entailment verifier confirms every sentence. Make every "
+        "sentence self-contained: name the concrete subject explicitly instead of starting "
+        "sentences with pronouns ('This mechanism', 'It', 'They'), and reuse the cited "
+        "block's terminology without adding unstated qualifiers.\n"
         "4. If the question asks about a topic NOT covered by the provided evidence blocks, "
         "reply with exactly ONE short plain sentence stating: "
         "'This topic is not covered in the indexed video segments, visual keyframes, or "
@@ -353,8 +358,9 @@ def _build_part1_messages(
         "5. Keep Part 1 concise (2-5 short factual sentences). Do NOT add headings, general "
         "background trivia, or Markdown fences."
     )
+    ws_line = f"WORKSPACE: {workspace_title}\n" if workspace_title else ""
     user_prompt = (
-        f"QUESTION: {question}{playback_hint}\n\n"
+        f"{ws_line}QUESTION: {question}{playback_hint}\n\n"
         "INDEXED EVIDENCE BLOCKS:\n"
         + "\n\n".join(source_blocks)
         + drift_section
@@ -417,6 +423,7 @@ async def ask_workspace_copilot(
     """Two-Part SSE Copilot: evidence -> source_token -> verification -> deep_dive_token."""
     access = await ensure_workspace_readable(repo, slug, current_user)
     ws_id = access["id"]
+    workspace_title = str(access.get("title") or slug)
 
     if not llm.is_configured:
         raise HTTPException(
@@ -496,7 +503,13 @@ async def ask_workspace_copilot(
             label = str(item["citation_label"])
             text = str(item.get("full_text") or item.get("snippet") or "").strip()
             valid_labels.add(label)
-            evidence_by_label[label] = text
+            item_title = str(item.get("title") or "").strip()
+            prefix_bits = [f"Workspace: {workspace_title}"]
+            if item_title:
+                prefix_bits.append(f"Section: {item_title}")
+            if item.get("locator"):
+                prefix_bits.append(f"Locator: {item['locator']}")
+            evidence_by_label[label] = ". ".join(prefix_bits) + f".\n{text}"
         # Append relevant drift facts only to video/visual/github citations whose text or
         # locator matches the drifted symbol so unrelated PDF premises stay crisp for NLI.
         if drift_notes and evidence_results:
@@ -545,6 +558,7 @@ async def ask_workspace_copilot(
                 evidence_results,
                 drift_notes,
                 payload.current_video_sec,
+                workspace_title=workspace_title,
             )
             idx = 0
             async for tok in llm.stream_chat(

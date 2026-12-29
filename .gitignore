@@ -39,3 +39,4 @@ venv/
 dist/
 build/
 *.egg-info/
+evals/latest_*_report.json

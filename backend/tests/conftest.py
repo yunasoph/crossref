@@ -103,6 +103,7 @@ class FakeWorkspaceRepository:
             return None
         return {
             "id": ws["id"],
+            "title": ws["title"],
             "is_public_demo": bool(ws["is_public_demo"]),
             "owner_user_id": ws.get("owner_user_id"),
         }

@@ -191,11 +191,11 @@ class WorkspaceRepository:
         return results
 
     async def get_workspace_access(self, slug: str) -> dict[str, Any] | None:
-        """Lightweight single-query lookup returning id, demo flag, and owner_user_id."""
+        """Lightweight single-query lookup returning id, title, demo flag, and owner_user_id."""
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT id, is_public_demo, owner_user_id FROM workspaces WHERE slug = %s;",
+                    "SELECT id, title, is_public_demo, owner_user_id FROM workspaces WHERE slug = %s;",
                     (slug,),
                 )
                 row = await cur.fetchone()
@@ -203,6 +203,7 @@ class WorkspaceRepository:
             return None
         return {
             "id": row["id"],
+            "title": row["title"],
             "is_public_demo": bool(row["is_public_demo"]),
             "owner_user_id": row.get("owner_user_id"),
         }

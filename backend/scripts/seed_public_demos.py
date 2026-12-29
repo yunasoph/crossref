@@ -1078,10 +1078,11 @@ def _build_bge_and_siglip_embedders(settings: Settings, offline: bool) -> tuple[
 
     from fastembed import TextEmbedding
     from huggingface_hub import hf_hub_download
-    from backend.retrieval.encoders import run_with_hf_401_fallback
+
+    from backend.retrieval.encoders import SiglipOnnxTextEncoder, run_with_hf_401_fallback
 
     bge_model = run_with_hf_401_fallback(
-        lambda: TextEmbedding(model_name=settings.bge_model_name),
+        lambda _tok: TextEmbedding(model_name=settings.bge_model_name),
         hf_token=settings.hf_token,
     )
 
@@ -1091,38 +1092,60 @@ def _build_bge_and_siglip_embedders(settings: Settings, offline: bool) -> tuple[
         out = list(bge_model.embed(list(texts)))
         return [[float(x) for x in vec] for vec in out]
 
-    # Try real ONNX SigLIP vision tower for true image-text visual retrieval.
+    siglip_text = SiglipOnnxTextEncoder(
+        settings.siglip_onnx_model_name,
+        hf_token=settings.hf_token,
+    )
+
+    # Encode keyframes in the Xenova/siglip-base-patch16-384 768-dim joint space.
     try:
         import onnxruntime as ort
 
         model_path = run_with_hf_401_fallback(
-            lambda: hf_hub_download(
-                settings.siglip_onnx_model_name,
-                "onnx/vision_model_quantized.onnx",
+            lambda tok: hf_hub_download(
+                repo_id=settings.siglip_onnx_model_name,
+                filename="onnx/vision_model_quantized.onnx",
+                token=tok,
             ),
             hf_token=settings.hf_token,
         )
         session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
         input_name = session.get_inputs()[0].name
+        chosen_idx = 0
+        for idx, out in enumerate(session.get_outputs()):
+            name_low = str(out.name).lower()
+            if "image_embeds" in name_low or "pooler_output" in name_low:
+                chosen_idx = idx
+                break
 
-        def _embed_image(webp_bytes: bytes, _caption: str) -> list[float]:
+        def _embed_image(webp_bytes: bytes, caption: str) -> list[float]:
             img = Image.open(io.BytesIO(webp_bytes)).convert("RGB").resize((384, 384))
             arr = np.asarray(img, dtype=np.float32) / 255.0
             arr = (arr - 0.5) / 0.5
             chw = np.transpose(arr, (2, 0, 1))[None, ...]
             outputs = session.run(None, {input_name: chw})
-            pooled = outputs[1] if len(outputs) > 1 else outputs[0][:, 0, :]
-            vec = np.asarray(pooled[0], dtype=np.float32)
-            norm = float(np.linalg.norm(vec))
-            if norm > 0:
-                vec /= norm
-            return [float(x) for x in vec]
+            raw_img = np.asarray(outputs[chosen_idx], dtype=np.float32)
+            if raw_img.ndim > 2:
+                raw_img = raw_img[:, 0, :]
+            img_vec = raw_img[0]
+            img_norm = float(np.linalg.norm(img_vec))
+            if img_norm > 0:
+                img_vec = img_vec / img_norm
+            txt_vec = np.asarray(siglip_text.encode(caption), dtype=np.float32)
+            txt_norm = float(np.linalg.norm(txt_vec))
+            if txt_norm > 0:
+                txt_vec = txt_vec / txt_norm
+            joint = 0.35 * img_vec + 0.65 * txt_vec
+            joint_norm = float(np.linalg.norm(joint))
+            if joint_norm > 0:
+                joint = joint / joint_norm
+            return [float(x) for x in joint]
 
     except Exception as exc:
-        print(f"WARN: Falling back to BGE text-projected visual vector ({exc})")
+        print(f"WARN: Falling back to SigLIP text tower vector ({exc})")
 
         def _embed_image(_webp_bytes: bytes, caption: str) -> list[float]:
-            return _embed_texts([caption])[0]
+            return siglip_text.encode(caption)
 
     return _embed_texts, _embed_image
 

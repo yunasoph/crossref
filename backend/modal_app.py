@@ -653,10 +653,14 @@ async def attach_companion_job(
 
 @app.function(
     image=api_image,
+    cpu=4.0,
+    memory=4096,
     region="ap-southeast",
+    min_containers=0,
     scaledown_window=60,
     secrets=_SECRETS,
 )
+@modal.concurrent(max_inputs=50, target_inputs=10)
 @modal.asgi_app()
 def fastapi_app() -> object:
     """Serve the CrossRef FastAPI gateway on a CPU container with 60s scaledown."""
