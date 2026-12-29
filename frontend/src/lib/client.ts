@@ -38,6 +38,26 @@ export type CompanionKind = "pdf" | "code";
 
 export type WorkspacePhase = "queued" | "indexing" | "ready" | "failed";
 
+export type WorkspaceScope = "showcase" | "personal" | "community";
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: string;
+}
+
+export interface SignUpInput {
+  email: string;
+  displayName: string;
+  password: string;
+}
+
+export interface SignInInput {
+  email: string;
+  password: string;
+}
+
 export interface CompanionSource {
   id: string;
   kind: CompanionKind;
@@ -109,6 +129,8 @@ export interface Workspace {
   title: string;
   description?: string;
   isPublicDemo: boolean;
+  scope: WorkspaceScope;
+  canDelete: boolean;
   videoSourceType: "youtube" | "upload";
   videoUrl: string;
   durationSec?: number;
@@ -378,8 +400,13 @@ export type UploadProgressCallback = (percent: number, label: string) => void;
 
 export interface CrossRefClient {
   getStatus(): Promise<ServiceStatus>;
+  getSession(): Promise<AuthUser | null>;
+  signUp(input: SignUpInput): Promise<AuthUser>;
+  signIn(input: SignInInput): Promise<AuthUser>;
+  signOut(): Promise<void>;
   listWorkspaces(): Promise<Workspace[]>;
   getWorkspace(slug: string): Promise<Workspace | null>;
+  deleteWorkspace(slug: string): Promise<void>;
   createWorkspace(
     input: NewWorkspaceInput,
     onUploadProgress?: UploadProgressCallback,

@@ -58,8 +58,9 @@ class SlidingWindowIpRateLimiter:
         bucket: str,
         limit: int,
         enabled: bool = True,
+        subject_key: str | None = None,
     ) -> RateLimitDecision:
-        """Record one request for (bucket, client_ip) or raise HTTP 429 if limit exceeded."""
+        """Record one request for (bucket, subject_key or client_ip) or raise HTTP 429."""
         bounded_limit = max(1, int(limit))
         if not enabled:
             return RateLimitDecision(
@@ -69,8 +70,8 @@ class SlidingWindowIpRateLimiter:
                 retry_after_sec=0,
             )
 
-        ip = extract_client_ip(request)
-        key = (bucket, ip)
+        actor = subject_key.strip() if subject_key and subject_key.strip() else extract_client_ip(request)
+        key = (bucket, actor)
         now = float(self._clock())
         cutoff = now - self._window_sec
 
@@ -87,10 +88,11 @@ class SlidingWindowIpRateLimiter:
 
             if len(dq) >= bounded_limit:
                 retry_after = max(1, int(math.ceil(self._window_sec - (now - dq[0]))))
+                scope_label = "account" if (subject_key and subject_key.startswith("user:")) else "IP"
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail=(
-                        f"Rate limit exceeded for {bucket} ({bounded_limit}/day per IP). "
+                        f"Rate limit exceeded for {bucket} ({bounded_limit}/day per {scope_label}). "
                         f"Retry after {retry_after}s."
                     ),
                     headers={

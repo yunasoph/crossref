@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   client,
+  type AuthUser,
   type Chapter,
   type CompanionDocument,
   type CompanionKind,
@@ -10,6 +11,8 @@ import {
   type FollowAlongCue,
   type JobProgressEvent,
   type ServiceStatus,
+  type SignInInput,
+  type SignUpInput,
   type TraceSpan,
   type VisualFrame,
   type Workspace,
@@ -32,6 +35,7 @@ export function useStudioState() {
     onnxReady: false,
     storageReady: false,
   });
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedSlug, setSelectedSlug] = useState<string>("");
   const [timeline, setTimeline] = useState<WorkspaceTimeline | null>(null);
@@ -65,7 +69,11 @@ export function useStudioState() {
       return;
     }
     try {
-      const items = await client.listWorkspaces();
+      const [sessionUser, items] = await Promise.all([
+        client.getSession(),
+        client.listWorkspaces(),
+      ]);
+      setUser(sessionUser);
       setWorkspaces(items);
       setSelectedSlug((prev) => {
         if (prev && items.some((w) => w.slug === prev)) return prev;
@@ -74,6 +82,51 @@ export function useStudioState() {
     } catch {
       setWorkspaces([]);
     }
+  }, []);
+
+  const signIn = useCallback(async (input: SignInInput) => {
+    const nextUser = await client.signIn(input);
+    setUser(nextUser);
+    const items = await client.listWorkspaces();
+    setWorkspaces(items);
+    setSelectedSlug((prev) => {
+      if (prev && items.some((w) => w.slug === prev)) return prev;
+      return items[0]?.slug ?? "";
+    });
+    return nextUser;
+  }, []);
+
+  const signUp = useCallback(async (input: SignUpInput) => {
+    const nextUser = await client.signUp(input);
+    setUser(nextUser);
+    const items = await client.listWorkspaces();
+    setWorkspaces(items);
+    setSelectedSlug((prev) => {
+      if (prev && items.some((w) => w.slug === prev)) return prev;
+      return items[0]?.slug ?? "";
+    });
+    return nextUser;
+  }, []);
+
+  const signOut = useCallback(async () => {
+    await client.signOut();
+    setUser(null);
+    const items = await client.listWorkspaces();
+    setWorkspaces(items);
+    setSelectedSlug((prev) => {
+      if (prev && items.some((w) => w.slug === prev)) return prev;
+      return items[0]?.slug ?? "";
+    });
+  }, []);
+
+  const deleteWorkspaceBySlug = useCallback(async (slug: string) => {
+    await client.deleteWorkspace(slug);
+    const items = await client.listWorkspaces();
+    setWorkspaces(items);
+    setSelectedSlug((prev) => {
+      if (prev !== slug && items.some((w) => w.slug === prev)) return prev;
+      return items[0]?.slug ?? "";
+    });
   }, []);
 
   useEffect(() => {
@@ -301,6 +354,11 @@ export function useStudioState() {
 
   return {
     status,
+    user,
+    signIn,
+    signUp,
+    signOut,
+    deleteWorkspaceBySlug,
     workspaces,
     setWorkspaces,
     selectedSlug,

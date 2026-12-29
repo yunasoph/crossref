@@ -1,6 +1,7 @@
 import type {
   AskCopilotParams,
   AttachCompanionInput,
+  AuthUser,
   Chapter,
   CompanionChunkSpan,
   CompanionDocument,
@@ -25,17 +26,69 @@ import type {
   SearchOutcome,
   SearchParams,
   ServiceStatus,
+  SignInInput,
+  SignUpInput,
   TraceSpan,
   UploadProgressCallback,
   VisualFrame,
   Workspace,
   WorkspacePhase,
+  WorkspaceScope,
   WorkspaceTimeline,
   WorkspaceTrace,
 } from "./client";
 
 const BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/+$/, "") || "http://localhost:8000";
+
+const AUTH_TOKEN_KEY = "crossref_auth_token";
+
+function readStoredToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (token) {
+      window.localStorage.setItem(AUTH_TOKEN_KEY, token);
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode failures.
+  }
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const token = readStoredToken();
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+interface WireAuthUser {
+  id: string;
+  email: string;
+  display_name: string;
+  created_at: string;
+}
+
+function toAuthUser(wire: WireAuthUser): AuthUser {
+  return {
+    id: wire.id,
+    email: wire.email,
+    displayName: wire.display_name,
+    createdAt: wire.created_at,
+  };
+}
 
 interface WireHealth {
   db_connected: boolean;
@@ -122,6 +175,8 @@ interface WireWorkspaceSummary {
   title: string;
   description?: string | null;
   is_public_demo?: boolean;
+  owner_scope?: WorkspaceScope;
+  can_delete?: boolean;
   video_source_type?: string;
   video_url?: string;
   video_duration_sec?: number | null;
@@ -136,6 +191,8 @@ interface WireWorkspaceDetail {
   title: string;
   description?: string | null;
   is_public_demo?: boolean;
+  owner_scope?: WorkspaceScope;
+  can_delete?: boolean;
   video_source_type?: string;
   video_url?: string;
   video_duration_sec?: number | null;
@@ -459,6 +516,8 @@ function toWorkspaceFromSummary(wire: WireWorkspaceSummary): Workspace {
     title: wire.title,
     description: wire.description ?? undefined,
     isPublicDemo: Boolean(wire.is_public_demo),
+    scope: wire.owner_scope ?? (wire.is_public_demo ? "showcase" : "community"),
+    canDelete: Boolean(wire.can_delete),
     videoSourceType: wire.video_source_type === "youtube" ? "youtube" : "upload",
     videoUrl: wire.video_url ?? "",
     durationSec: wire.video_duration_sec ?? undefined,
@@ -481,6 +540,8 @@ function toWorkspaceFromDetail(wire: WireWorkspaceDetail): Workspace {
     title: wire.title,
     description: wire.description ?? undefined,
     isPublicDemo: Boolean(wire.is_public_demo),
+    scope: wire.owner_scope ?? (wire.is_public_demo ? "showcase" : "community"),
+    canDelete: Boolean(wire.can_delete),
     videoSourceType: wire.video_source_type === "youtube" ? "youtube" : "upload",
     videoUrl: wire.video_url ?? "",
     durationSec: wire.video_duration_sec ?? undefined,
@@ -512,7 +573,7 @@ async function uploadFileWithProgress(
 
   const presignRes = await fetch(`${BASE_URL}/api/v1/uploads/presign`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
       filename: file.name,
       content_type: contentType,
@@ -645,8 +706,83 @@ export function createHttpClient(): CrossRefClient {
       }
     },
 
+    async getSession(): Promise<AuthUser | null> {
+      const token = readStoredToken();
+      if (!token) return null;
+      try {
+        const res = await fetch(`${BASE_URL}/api/v1/auth/me`, {
+          headers: authHeaders(),
+          cache: "no-store",
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { authenticated?: boolean; user?: WireAuthUser | null };
+        if (!data.authenticated || !data.user) {
+          writeStoredToken(null);
+          return null;
+        }
+        return toAuthUser(data.user);
+      } catch {
+        return null;
+      }
+    },
+
+    async signUp(input: SignUpInput): Promise<AuthUser> {
+      const res = await fetch(`${BASE_URL}/api/v1/auth/signup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: input.email.trim(),
+          display_name: input.displayName.trim(),
+          password: input.password,
+        }),
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        throw new Error(await readErrorMessage(res, "Could not create account."));
+      }
+      const data = (await res.json()) as { token: string; user: WireAuthUser };
+      writeStoredToken(data.token);
+      return toAuthUser(data.user);
+    },
+
+    async signIn(input: SignInInput): Promise<AuthUser> {
+      const res = await fetch(`${BASE_URL}/api/v1/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: input.email.trim(),
+          password: input.password,
+        }),
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        throw new Error(await readErrorMessage(res, "Invalid email or password."));
+      }
+      const data = (await res.json()) as { token: string; user: WireAuthUser };
+      writeStoredToken(data.token);
+      return toAuthUser(data.user);
+    },
+
+    async signOut(): Promise<void> {
+      const token = readStoredToken();
+      writeStoredToken(null);
+      if (!token) return;
+      try {
+        await fetch(`${BASE_URL}/api/v1/auth/logout`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        });
+      } catch {
+        // Local session cleared regardless of network failure.
+      }
+    },
+
     async listWorkspaces(): Promise<Workspace[]> {
-      const res = await fetch(`${BASE_URL}/api/v1/workspaces`, { cache: "no-store" });
+      const res = await fetch(`${BASE_URL}/api/v1/workspaces`, {
+        headers: authHeaders(),
+        cache: "no-store",
+      });
       if (res.status === 503) return [];
       if (!res.ok) {
         throw new Error(await readErrorMessage(res, "Unable to load workspaces."));
@@ -657,6 +793,7 @@ export function createHttpClient(): CrossRefClient {
 
     async getWorkspace(slug: string): Promise<Workspace | null> {
       const res = await fetch(`${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}`, {
+        headers: authHeaders(),
         cache: "no-store",
       });
       if (res.status === 404) return null;
@@ -665,6 +802,17 @@ export function createHttpClient(): CrossRefClient {
       }
       const data = (await res.json()) as WireWorkspaceDetail;
       return toWorkspaceFromDetail(data);
+    },
+
+    async deleteWorkspace(slug: string): Promise<void> {
+      const res = await fetch(`${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        throw new Error(await readErrorMessage(res, "Could not delete workspace."));
+      }
     },
 
     async createWorkspace(
@@ -690,7 +838,7 @@ export function createHttpClient(): CrossRefClient {
 
       const res = await fetch(`${BASE_URL}/api/v1/workspaces`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           title: input.title?.trim() || undefined,
           video_source_type: videoSourceType,
@@ -734,7 +882,7 @@ export function createHttpClient(): CrossRefClient {
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/companions`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             source_type: input.kind === "pdf" ? "pdf" : "github",
             source_url: sourceUrl,
@@ -758,7 +906,7 @@ export function createHttpClient(): CrossRefClient {
     async getTimeline(slug: string): Promise<WorkspaceTimeline | null> {
       const res = await fetch(
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/timeline`,
-        { cache: "no-store" },
+        { headers: authHeaders(), cache: "no-store" },
       );
       if (res.status === 404) return null;
       if (!res.ok) {
@@ -790,7 +938,7 @@ export function createHttpClient(): CrossRefClient {
       const qs = kind ? `?frame_type=${encodeURIComponent(kind)}` : "";
       const res = await fetch(
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/frames${qs}`,
-        { cache: "no-store" },
+        { headers: authHeaders(), cache: "no-store" },
       );
       if (!res.ok) {
         throw new Error(await readErrorMessage(res, "Unable to load keyframes."));
@@ -802,7 +950,7 @@ export function createHttpClient(): CrossRefClient {
     async listDrift(slug: string): Promise<DriftAlert[]> {
       const res = await fetch(
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/drift`,
-        { cache: "no-store" },
+        { headers: authHeaders(), cache: "no-store" },
       );
       if (!res.ok) {
         throw new Error(await readErrorMessage(res, "Unable to load code drift."));
@@ -819,7 +967,7 @@ export function createHttpClient(): CrossRefClient {
       const url =
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}` +
         `/companions/${encodeURIComponent(sourceId)}/item?locator=${encodeURIComponent(locator)}`;
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url, { headers: authHeaders(), cache: "no-store" });
       if (res.status === 404) return null;
       if (!res.ok) {
         throw new Error(await readErrorMessage(res, "Unable to load companion document."));
@@ -853,7 +1001,7 @@ export function createHttpClient(): CrossRefClient {
       const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : "";
       const res = await fetch(
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/trace${qs}`,
-        { cache: "no-store" },
+        { headers: authHeaders(), cache: "no-store" },
       );
       if (res.status === 404) return null;
       if (!res.ok) {
@@ -960,7 +1108,7 @@ export function createHttpClient(): CrossRefClient {
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/search`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             query: params.query,
             mode: params.mode,
@@ -1007,10 +1155,10 @@ export function createHttpClient(): CrossRefClient {
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/ask`,
         {
           method: "POST",
-          headers: {
+          headers: authHeaders({
             "Content-Type": "application/json",
             Accept: "text/event-stream",
-          },
+          }),
           body: JSON.stringify({
             question: params.question,
             mode: params.mode ?? "hybrid_rrf_rerank",

@@ -7,14 +7,17 @@ from typing import Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 
 from backend.api.deps import (
     CompanionDispatcher,
     JobDispatcher,
+    compute_workspace_permissions,
+    ensure_workspace_readable,
     get_app_settings,
     get_companion_dispatcher,
     get_job_dispatcher,
+    get_optional_current_user,
     get_presigner,
     get_query_encoder,
     get_rate_limiter,
@@ -137,10 +140,19 @@ def _normalize_companions(payload: CreateWorkspaceRequest) -> list[dict[str, str
 async def list_workspaces(
     limit: int = Query(default=50, ge=1, le=200),
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> WorkspaceListResponse:
-    """List public demo workspaces and user-created workspaces."""
-    rows = await repo.list_workspaces(limit=limit)
-    summaries = [WorkspaceSummary.model_validate(row) for row in rows]
+    """List public demo workspaces, community workspaces, and the viewer's private workspaces."""
+    viewer_id = current_user["id"] if current_user is not None else None
+    rows = await repo.list_workspaces(limit=limit, viewer_user_id=viewer_id)  # type: ignore[arg-type]
+    summaries: list[WorkspaceSummary] = []
+    for row in rows:
+        owner_scope, can_delete = compute_workspace_permissions(row, current_user)
+        summaries.append(
+            WorkspaceSummary.model_validate(
+                {**row, "owner_scope": owner_scope, "can_delete": can_delete}
+            )
+        )
     return WorkspaceListResponse(workspaces=summaries, total=len(summaries))
 
 
@@ -148,15 +160,47 @@ async def list_workspaces(
 async def get_workspace(
     slug: str,
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> WorkspaceDetailResponse:
     """Fetch workspace metadata, companions, chapters, and latest ingestion job."""
+    await ensure_workspace_readable(repo, slug, current_user)
     row = await repo.get_workspace_by_slug(slug)
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Workspace '{slug}' was not found.",
         )
-    return WorkspaceDetailResponse.model_validate(row)
+    owner_scope, can_delete = compute_workspace_permissions(row, current_user)
+    return WorkspaceDetailResponse.model_validate(
+        {**row, "owner_scope": owner_scope, "can_delete": can_delete}
+    )
+
+
+@router.delete("/{slug}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_workspace(
+    slug: str,
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
+) -> Response:
+    """Delete a personal workspace owned by the signed-in caller."""
+    if current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sign in to delete a personal workspace.",
+        )
+    access = await ensure_workspace_readable(repo, slug, current_user)
+    if access["is_public_demo"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public showcase workspaces cannot be deleted.",
+        )
+    if access["owner_user_id"] != current_user["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only delete your own personal workspaces.",
+        )
+    await repo.delete_workspace(access["id"])
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{slug}/trace", response_model=WorkspaceTraceResponse)
@@ -164,8 +208,10 @@ async def get_workspace_trace(
     slug: str,
     job_id: UUID | None = Query(default=None),  # noqa: B008
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> WorkspaceTraceResponse:
     """Return full waterfall trace spans, speedup ratio, and cost estimate for a workspace job."""
+    await ensure_workspace_readable(repo, slug, current_user)
     trace = await repo.get_workspace_trace(slug, job_id=job_id)
     if trace is None:
         raise HTTPException(
@@ -189,8 +235,10 @@ async def list_workspace_frames(
     | None = Query(default=None),  # noqa: B008
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
     storage: S3ObjectStorage = Depends(get_presigner),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> VisualFrameListResponse:
     """List extracted visual keyframes with VLM metadata and vector dimensions."""
+    await ensure_workspace_readable(repo, slug, current_user)
     rows = await repo.list_visual_frames(slug, frame_type=frame_type)
     if rows is None:
         raise HTTPException(
@@ -219,25 +267,17 @@ async def attach_companion(
     settings: Settings = Depends(get_app_settings),  # noqa: B008
     rate_limiter: SlidingWindowIpRateLimiter = Depends(get_rate_limiter),  # noqa: B008
     dispatch_companion: CompanionDispatcher = Depends(get_companion_dispatcher),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> AttachCompanionResponse:
     """Attach a PDF or GitHub repo to an existing workspace without re-transcribing video."""
-    lookup_id = getattr(repo, "get_workspace_id_by_slug", None)
-    if callable(lookup_id):
-        existing_ws_id = await lookup_id(slug)
-    else:
-        existing_ws = await repo.get_workspace_by_slug(slug)
-        existing_ws_id = existing_ws["id"] if existing_ws is not None else None
-    if existing_ws_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workspace '{slug}' was not found.",
-        )
-
+    await ensure_workspace_readable(repo, slug, current_user)
+    is_signed_in = current_user is not None
     rate_limiter.enforce(
         request,
         bucket="custom_ingestion",
-        limit=settings.rate_limit_ingestions_per_day,
+        limit=settings.rate_limit_ingestions_per_day * (3 if is_signed_in else 1),
         enabled=settings.rate_limit_enabled,
+        subject_key=f"user:{current_user['id']}" if is_signed_in else None,
     )
 
     url = payload.source_url.strip()
@@ -270,8 +310,10 @@ async def get_workspace_timeline(
     slug: str,
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
     storage: S3ObjectStorage = Depends(get_presigner),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> WorkspaceTimelineResponse:
     """Return adaptive Follow-Along intervals, chapters, keyframes, heatmap, and drift."""
+    await ensure_workspace_readable(repo, slug, current_user)
     timeline = await repo.get_workspace_timeline(slug)
     if timeline is None:
         raise HTTPException(
@@ -299,8 +341,10 @@ async def list_workspace_drift(
     ]
     | None = Query(default=None),  # noqa: B008
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> WorkspaceDriftResponse:
     """Return all code_drift_events detected for GitHub companions on this workspace."""
+    await ensure_workspace_readable(repo, slug, current_user)
     rows = await repo.list_workspace_drift(slug, drift_status=drift_status)
     if rows is None:
         raise HTTPException(
@@ -329,8 +373,10 @@ async def get_companion_item(
     locator: str = Query(..., min_length=1, max_length=512),  # noqa: B008
     repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
     storage: S3ObjectStorage = Depends(get_presigner),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> CompanionItemResponse:
     """Return full GitHub file content or PDF page text + WebP preview thumbnail."""
+    await ensure_workspace_readable(repo, slug, current_user)
     item = await repo.get_companion_item(slug, source_id, locator)
     if item is None:
         raise HTTPException(
@@ -397,19 +443,11 @@ async def search_workspace(
     settings: Settings = Depends(get_app_settings),  # noqa: B008
     encoder: QueryEncoderProtocol = Depends(get_query_encoder),  # noqa: B008
     reranker: RerankerProtocol = Depends(get_reranker),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> WorkspaceSearchResponse:
     """Multi-modal hybrid search (BGE + FTS + SigLIP) with weighted RRF, rerank, and X-Ray."""
-    lookup_id = getattr(repo, "get_workspace_id_by_slug", None)
-    if callable(lookup_id):
-        ws_id = await lookup_id(slug)
-    else:
-        ws = await repo.get_workspace_by_slug(slug)
-        ws_id = ws["id"] if ws is not None else None
-    if ws_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workspace '{slug}' was not found.",
-        )
+    access = await ensure_workspace_readable(repo, slug, current_user)
+    ws_id: UUID = access["id"]
 
     response_payload = await execute_hybrid_search(
         workspace_id=ws_id,
@@ -440,18 +478,22 @@ async def create_workspace(
     settings: Settings = Depends(get_app_settings),  # noqa: B008
     rate_limiter: SlidingWindowIpRateLimiter = Depends(get_rate_limiter),  # noqa: B008
     dispatch_job: JobDispatcher = Depends(get_job_dispatcher),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
 ) -> CreateWorkspaceResponse:
     """Create a QUEUED workspace and ingestion job, then dispatch async ingestion."""
+    is_signed_in = current_user is not None
     rate_limiter.enforce(
         request,
         bucket="custom_ingestion",
-        limit=settings.rate_limit_ingestions_per_day,
+        limit=settings.rate_limit_ingestions_per_day * (3 if is_signed_in else 1),
         enabled=settings.rate_limit_enabled,
+        subject_key=f"user:{current_user['id']}" if is_signed_in else None,
     )
     video_source_type = _infer_video_source_type(payload.video_url, payload.video_source_type)
     title = _derive_title(payload)
     companions = _normalize_companions(payload)
 
+    owner_id = current_user["id"] if is_signed_in else None
     workspace_row, job_id = await repo.create_workspace_with_job(
         title=title,
         description=payload.description.strip() if payload.description else None,
@@ -459,9 +501,13 @@ async def create_workspace(
         video_source_type=video_source_type,
         video_url=payload.video_url.strip(),
         companions=companions,
+        owner_user_id=owner_id,  # type: ignore[arg-type]
     )
     await dispatch_job(workspace_row["id"], job_id)
+    owner_scope, can_delete = compute_workspace_permissions(workspace_row, current_user)
     return CreateWorkspaceResponse(
         job_id=job_id,
-        workspace=WorkspaceDetailResponse.model_validate(workspace_row),
+        workspace=WorkspaceDetailResponse.model_validate(
+            {**workspace_row, "owner_scope": owner_scope, "can_delete": can_delete}
+        ),
     )

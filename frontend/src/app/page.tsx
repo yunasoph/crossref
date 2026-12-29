@@ -2,17 +2,21 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AttachCompanionModal } from "@/components/AttachCompanionModal";
+import { AuthModal } from "@/components/AuthModal";
 import { CopilotDrawer } from "@/components/CopilotDrawer";
 import { EngineHealthPill } from "@/components/EngineHealthPill";
 import { FollowAlongPane } from "@/components/FollowAlongPane";
 import {
   ActivityIcon,
   LayersIcon,
+  LockIcon,
   MoonIcon,
   PlusIcon,
   SearchIcon,
   SparklesIcon,
   SunIcon,
+  TrashIcon,
+  UserIcon,
 } from "@/components/icons";
 import { NewWorkspaceModal } from "@/components/NewWorkspaceModal";
 import { RetrievalXRayDrawer } from "@/components/RetrievalXRayDrawer";
@@ -66,6 +70,7 @@ export default function HomePage() {
   const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
   const [newWsOpen, setNewWsOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
   const [xrayOpen, setXrayOpen] = useState(false);
   const [waterfallOpen, setWaterfallOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
@@ -88,7 +93,7 @@ export default function HomePage() {
     setStatusNote("");
   }, [studio.selectedSlug]);
 
-  const anyOverlayOpen = newWsOpen || attachOpen || xrayOpen || waterfallOpen || copilotOpen;
+  const anyOverlayOpen = newWsOpen || attachOpen || authOpen || xrayOpen || waterfallOpen || copilotOpen;
 
   // Global keyboard shortcuts: / (focus search without inserting "/"), Cmd/Ctrl+K, Cmd/Ctrl+J.
   useEffect(() => {
@@ -274,6 +279,38 @@ export default function HomePage() {
     ? OPERATING_MODE_LABELS[studio.timeline.operatingMode] ?? "Video Only"
     : null;
 
+  const groupedWorkspaces = useMemo(() => {
+    const personal = studio.workspaces.filter((w) => w.scope === "personal");
+    const showcase = studio.workspaces.filter((w) => w.scope === "showcase");
+    const community = studio.workspaces.filter((w) => w.scope === "community");
+    return {
+      personal,
+      showcase,
+      community,
+      hasGroups: personal.length > 0 && (showcase.length > 0 || community.length > 0),
+    };
+  }, [studio.workspaces]);
+
+  const userInitials = useMemo(() => {
+    if (!studio.user?.displayName) return "";
+    return studio.user.displayName
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase() ?? "")
+      .join("");
+  }, [studio.user]);
+
+  async function handleDeleteActiveWorkspace() {
+    if (!studio.activeWorkspace?.canDelete) return;
+    try {
+      await studio.deleteWorkspaceBySlug(studio.activeWorkspace.slug);
+      setStatusNote("Workspace deleted.");
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : "Could not delete workspace.");
+    }
+  }
+
   return (
     <main className="cr-shell">
       {/* Studio Top Bar */}
@@ -285,6 +322,12 @@ export default function HomePage() {
           {opModeBadge && (
             <span className="cr-badge hidden sm:inline-flex">{opModeBadge}</span>
           )}
+          {studio.activeWorkspace?.scope === "personal" && (
+            <span className="cr-badge cr-badge-ok hidden items-center gap-1 sm:inline-flex">
+              <LockIcon width={11} height={11} />
+              <span>Private</span>
+            </span>
+          )}
         </div>
 
         <select
@@ -295,10 +338,38 @@ export default function HomePage() {
           onChange={(e) => {
             studio.setSelectedSlug(e.target.value);
           }}
-          className="cr-control max-w-[320px] truncate text-[13px] font-medium"
+          className="cr-control max-w-[300px] truncate text-[13px] font-medium"
         >
           {studio.workspaces.length === 0 ? (
             <option value="">No workspaces</option>
+          ) : groupedWorkspaces.hasGroups ? (
+            <>
+              <optgroup label="My Workspaces">
+                {groupedWorkspaces.personal.map((ws) => (
+                  <option key={ws.id} value={ws.slug}>
+                    {ws.title}
+                  </option>
+                ))}
+              </optgroup>
+              {groupedWorkspaces.showcase.length > 0 && (
+                <optgroup label="Public Showcase">
+                  {groupedWorkspaces.showcase.map((ws) => (
+                    <option key={ws.id} value={ws.slug}>
+                      {ws.title}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {groupedWorkspaces.community.length > 0 && (
+                <optgroup label="Community">
+                  {groupedWorkspaces.community.map((ws) => (
+                    <option key={ws.id} value={ws.slug}>
+                      {ws.title}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </>
           ) : (
             studio.workspaces.map((ws) => (
               <option key={ws.id} value={ws.slug}>
@@ -307,6 +378,19 @@ export default function HomePage() {
             ))
           )}
         </select>
+
+        {studio.activeWorkspace?.canDelete && (
+          <button
+            type="button"
+            onClick={() => void handleDeleteActiveWorkspace()}
+            aria-label="Delete workspace"
+            title="Delete this private workspace"
+            className="cr-control inline-flex items-center gap-1 !px-2 text-[var(--err)]"
+          >
+            <TrashIcon width={14} height={14} />
+            <span className="hidden lg:inline">Delete</span>
+          </button>
+        )}
 
         {studio.activeWorkspace && (
           <>
@@ -346,6 +430,33 @@ export default function HomePage() {
         >
           {theme === "dark" ? <SunIcon width={14} height={14} /> : <MoonIcon width={14} height={14} />}
         </button>
+
+        {studio.user ? (
+          <button
+            type="button"
+            onClick={() => void studio.signOut()}
+            className="cr-control inline-flex items-center gap-1.5"
+            title={`Signed in as ${studio.user.email} — click to sign out`}
+          >
+            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--code)] text-[10px] font-bold text-white">
+              {userInitials || "U"}
+            </span>
+            <span className="hidden max-w-[110px] truncate sm:inline">
+              {studio.user.displayName}
+            </span>
+            <span className="text-[11.5px] text-[var(--mute)]">Sign out</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setAuthOpen(true)}
+            className="cr-control inline-flex items-center gap-1.5"
+            title="Optional account for private workspaces and 3× daily quota"
+          >
+            <UserIcon width={14} height={14} />
+            <span>Sign in</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -597,6 +708,17 @@ export default function HomePage() {
           open={newWsOpen}
           onClose={() => setNewWsOpen(false)}
           onCreated={handleWorkspaceCreated}
+          user={studio.user}
+          onRequestAuth={() => setAuthOpen(true)}
+        />
+      )}
+
+      {authOpen && (
+        <AuthModal
+          open={authOpen}
+          onClose={() => setAuthOpen(false)}
+          onSignIn={studio.signIn}
+          onSignUp={studio.signUp}
         />
       )}
 

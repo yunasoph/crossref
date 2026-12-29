@@ -73,8 +73,12 @@ class WorkspaceRepository:
         has_vector = bool(row["has_vector"]) if row is not None else False
         return True, has_vector, elapsed_ms
 
-    async def list_workspaces(self, limit: int = 50) -> list[dict[str, Any]]:
-        """List public demos and user workspaces with companion types and latest job."""
+    async def list_workspaces(
+        self,
+        limit: int = 50,
+        viewer_user_id: UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        """List public demos, community workspaces, and the signed-in viewer's private workspaces."""
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
@@ -85,6 +89,7 @@ class WorkspaceRepository:
                         w.title,
                         w.description,
                         w.is_public_demo,
+                        w.owner_user_id,
                         w.video_source_type,
                         w.video_url,
                         w.video_duration_sec,
@@ -124,10 +129,18 @@ class WorkspaceRepository:
                         ORDER BY created_at DESC
                         LIMIT 1
                     ) j ON TRUE
-                    ORDER BY w.is_public_demo DESC, w.created_at DESC
+                    WHERE (
+                        w.is_public_demo = TRUE
+                        OR w.owner_user_id IS NULL
+                        OR (%s::UUID IS NOT NULL AND w.owner_user_id = %s::UUID)
+                    )
+                    ORDER BY
+                        CASE WHEN %s::UUID IS NOT NULL AND w.owner_user_id = %s::UUID THEN 0 ELSE 1 END ASC,
+                        w.is_public_demo DESC,
+                        w.created_at DESC
                     LIMIT %s;
                     """,
-                    (limit,),
+                    (viewer_user_id, viewer_user_id, viewer_user_id, viewer_user_id, limit),
                 )
                 rows = await cur.fetchall()
 
@@ -164,6 +177,7 @@ class WorkspaceRepository:
                     "title": row["title"],
                     "description": row["description"],
                     "is_public_demo": row["is_public_demo"],
+                    "owner_user_id": row.get("owner_user_id"),
                     "video_source_type": row["video_source_type"],
                     "video_url": row["video_url"],
                     "video_duration_sec": row["video_duration_sec"],
@@ -175,6 +189,24 @@ class WorkspaceRepository:
                 }
             )
         return results
+
+    async def get_workspace_access(self, slug: str) -> dict[str, Any] | None:
+        """Lightweight single-query lookup returning id, title, demo flag, and owner_user_id."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id, title, is_public_demo, owner_user_id FROM workspaces WHERE slug = %s;",
+                    (slug,),
+                )
+                row = await cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "is_public_demo": bool(row["is_public_demo"]),
+            "owner_user_id": row.get("owner_user_id"),
+        }
 
     async def get_workspace_id_by_slug(self, slug: str) -> UUID | None:
         """Lightweight single-query lookup returning only the workspace UUID."""
@@ -197,7 +229,7 @@ class WorkspaceRepository:
                 await cur.execute(
                     """
                     SELECT
-                        id, slug, title, description, is_public_demo,
+                        id, slug, title, description, is_public_demo, owner_user_id,
                         video_source_type, video_url, video_duration_sec,
                         heatmap_color_map, status, created_at, updated_at
                     FROM workspaces
@@ -252,6 +284,7 @@ class WorkspaceRepository:
             "title": workspace["title"],
             "description": workspace["description"],
             "is_public_demo": workspace["is_public_demo"],
+            "owner_user_id": workspace.get("owner_user_id"),
             "video_source_type": workspace["video_source_type"],
             "video_url": workspace["video_url"],
             "video_duration_sec": workspace["video_duration_sec"],
@@ -273,6 +306,8 @@ class WorkspaceRepository:
         video_source_type: str,
         video_url: str,
         companions: list[dict[str, str]],
+        owner_user_id: UUID | None = None,
+        is_public_demo: bool = False,
     ) -> tuple[dict[str, Any], UUID]:
         """Atomically create a QUEUED workspace, optional companions, and ingestion job."""
         base_slug = slugify(requested_slug or title)
@@ -295,16 +330,24 @@ class WorkspaceRepository:
                     await cur.execute(
                         """
                         INSERT INTO workspaces (
-                            slug, title, description, is_public_demo,
+                            slug, title, description, is_public_demo, owner_user_id,
                             video_source_type, video_url, status
                         )
-                        VALUES (%s, %s, %s, FALSE, %s, %s, 'QUEUED')
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, 'QUEUED')
                         RETURNING
-                            id, slug, title, description, is_public_demo,
+                            id, slug, title, description, is_public_demo, owner_user_id,
                             video_source_type, video_url, video_duration_sec,
                             heatmap_color_map, status, created_at, updated_at;
                         """,
-                        (slug, title, description, video_source_type, video_url),
+                        (
+                            slug,
+                            title,
+                            description,
+                            bool(is_public_demo),
+                            owner_user_id,
+                            video_source_type,
+                            video_url,
+                        ),
                     )
                     workspace = await cur.fetchone()
                     if workspace is None:
@@ -350,6 +393,7 @@ class WorkspaceRepository:
             "title": workspace["title"],
             "description": workspace["description"],
             "is_public_demo": workspace["is_public_demo"],
+            "owner_user_id": workspace.get("owner_user_id"),
             "video_source_type": workspace["video_source_type"],
             "video_url": workspace["video_url"],
             "video_duration_sec": workspace["video_duration_sec"],
@@ -1835,3 +1879,211 @@ class WorkspaceRepository:
             },
             "spans": spans,
         }
+
+    # --- Phase 8: Optional Accounts, Workspace Delete & Eval Runs ---
+
+    async def delete_workspace(self, workspace_id: UUID) -> None:
+        """Delete a workspace and cascade all dependent records."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("DELETE FROM workspaces WHERE id = %s;", (workspace_id,))
+
+    async def create_user(
+        self,
+        *,
+        email: str,
+        display_name: str,
+        password_hash: str,
+    ) -> dict[str, Any]:
+        """Insert a new user account, raising ValueError if the email already exists."""
+        from psycopg.errors import UniqueViolation
+
+        try:
+            async with self._pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        INSERT INTO users (email, display_name, password_hash)
+                        VALUES (%s, %s, %s)
+                        RETURNING id, email, display_name, password_hash, created_at;
+                        """,
+                        (email, display_name, password_hash),
+                    )
+                    row = await cur.fetchone()
+        except UniqueViolation as exc:
+            raise ValueError("An account with this email already exists.") from exc
+        if row is None:
+            raise RuntimeError("Failed to create user record.")
+        return dict(row)
+
+    async def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        """Fetch a user row including password hash by normalized email."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, email, display_name, password_hash, created_at
+                    FROM users
+                    WHERE email = %s;
+                    """,
+                    (email,),
+                )
+                row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def create_user_session(
+        self,
+        *,
+        user_id: UUID,
+        token_hash: str,
+        expires_at: datetime,
+    ) -> None:
+        """Persist a hashed opaque session token."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO user_sessions (user_id, token_hash, expires_at)
+                    VALUES (%s, %s, %s);
+                    """,
+                    (user_id, token_hash, expires_at),
+                )
+
+    async def get_user_by_session_token_hash(self, token_hash: str) -> dict[str, Any] | None:
+        """Return the active user owning an unexpired session token hash."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT u.id, u.email, u.display_name, u.created_at
+                    FROM user_sessions s
+                    JOIN users u ON u.id = s.user_id
+                    WHERE s.token_hash = %s AND s.expires_at > NOW();
+                    """,
+                    (token_hash,),
+                )
+                row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def delete_user_session(self, token_hash: str) -> None:
+        """Revoke a session token by its hash."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM user_sessions WHERE token_hash = %s;",
+                    (token_hash,),
+                )
+
+    async def insert_eval_run(
+        self,
+        *,
+        run_label: str,
+        retrieval_mode: str,
+        dataset_size: int,
+        recall_at_5: float,
+        visual_recall_at_5: float | None,
+        mrr_at_10: float,
+        p95_latency_ms: float,
+        copilot_block1_faithfulness: float | None = None,
+        avg_cost_per_hour_usd: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist one retrieval ablation row in eval_runs."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO eval_runs (
+                        run_label, retrieval_mode, dataset_size,
+                        recall_at_5, visual_recall_at_5, mrr_at_10,
+                        p95_latency_ms, copilot_block1_faithfulness, avg_cost_per_hour_usd
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING
+                        id, run_label, retrieval_mode, dataset_size,
+                        recall_at_5, visual_recall_at_5, mrr_at_10,
+                        p95_latency_ms, copilot_block1_faithfulness,
+                        avg_cost_per_hour_usd, created_at;
+                    """,
+                    (
+                        run_label,
+                        retrieval_mode,
+                        dataset_size,
+                        recall_at_5,
+                        visual_recall_at_5,
+                        mrr_at_10,
+                        p95_latency_ms,
+                        copilot_block1_faithfulness,
+                        avg_cost_per_hour_usd,
+                    ),
+                )
+                row = await cur.fetchone()
+        if row is None:
+            raise RuntimeError("Failed to insert eval_runs row.")
+        cost = row.get("avg_cost_per_hour_usd")
+        return {**dict(row), "avg_cost_per_hour_usd": float(cost) if cost is not None else None}
+
+    async def update_eval_run_copilot_faithfulness(
+        self,
+        run_label: str,
+        faithfulness: float,
+    ) -> None:
+        """Attach Copilot Part-1 faithfulness to the hybrid_rrf_rerank row of a run."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE eval_runs
+                    SET copilot_block1_faithfulness = %s
+                    WHERE run_label = %s AND retrieval_mode = 'hybrid_rrf_rerank';
+                    """,
+                    (faithfulness, run_label),
+                )
+
+    async def list_latest_eval_runs(self, run_label: str | None = None) -> list[dict[str, Any]]:
+        """Return all retrieval mode rows for the specified or most recent eval run_label."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                target_label = run_label
+                if not target_label:
+                    await cur.execute(
+                        """
+                        SELECT run_label
+                        FROM eval_runs
+                        GROUP BY run_label
+                        ORDER BY MAX(created_at) DESC
+                        LIMIT 1;
+                        """
+                    )
+                    latest = await cur.fetchone()
+                    if latest is None:
+                        return []
+                    target_label = str(latest["run_label"])
+
+                await cur.execute(
+                    """
+                    SELECT
+                        id, run_label, retrieval_mode, dataset_size,
+                        recall_at_5, visual_recall_at_5, mrr_at_10,
+                        p95_latency_ms, copilot_block1_faithfulness,
+                        avg_cost_per_hour_usd, created_at
+                    FROM eval_runs
+                    WHERE run_label = %s
+                    ORDER BY CASE retrieval_mode
+                        WHEN 'vector_only' THEN 1
+                        WHEN 'lexical_only' THEN 2
+                        WHEN 'visual_only' THEN 3
+                        WHEN 'hybrid_rrf' THEN 4
+                        WHEN 'hybrid_rrf_rerank' THEN 5
+                        ELSE 6
+                    END ASC;
+                    """,
+                    (target_label,),
+                )
+                rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            cost = row.get("avg_cost_per_hour_usd")
+            out.append(
+                {**dict(row), "avg_cost_per_hour_usd": float(cost) if cost is not None else None}
+            )
+        return out

@@ -108,12 +108,17 @@ class IngestionJobSummary(BaseModel):
     created_at: datetime
 
 
+WorkspaceOwnerScope = Literal["showcase", "personal", "community"]
+
+
 class WorkspaceSummary(BaseModel):
     id: UUID
     slug: str
     title: str
     description: str | None = None
     is_public_demo: bool
+    owner_scope: WorkspaceOwnerScope = "community"
+    can_delete: bool = False
     video_source_type: Literal["youtube", "r2_upload"]
     video_url: str
     video_duration_sec: int | None = None
@@ -135,6 +140,8 @@ class WorkspaceDetailResponse(BaseModel):
     title: str
     description: str | None = None
     is_public_demo: bool
+    owner_scope: WorkspaceOwnerScope = "community"
+    can_delete: bool = False
     video_source_type: Literal["youtube", "r2_upload"]
     video_url: str
     video_duration_sec: int | None = None
@@ -493,3 +500,54 @@ class CopilotVerificationEventOut(BaseModel):
     unsupported_count: int
     nli_latency_ms: float
     sentences: list[SentenceVerificationOut] = Field(default_factory=list)
+
+
+# --- Phase 8: Optional Accounts & Automated Evals ---
+
+
+class AuthUserOut(BaseModel):
+    id: UUID
+    email: str
+    display_name: str
+    created_at: datetime
+
+
+class SignUpRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    display_name: str = Field(..., min_length=1, max_length=80)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class SignInRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class AuthTokenResponse(BaseModel):
+    token: str
+    expires_at: datetime
+    user: AuthUserOut
+
+
+class AuthSessionResponse(BaseModel):
+    authenticated: bool
+    user: AuthUserOut | None = None
+
+
+class EvalRunOut(BaseModel):
+    id: UUID
+    run_label: str
+    retrieval_mode: RetrievalMode
+    dataset_size: int
+    recall_at_5: float
+    visual_recall_at_5: float | None = None
+    mrr_at_10: float
+    p95_latency_ms: float
+    copilot_block1_faithfulness: float | None = None
+    avg_cost_per_hour_usd: float | None = None
+    created_at: datetime
+
+
+class LatestEvalsResponse(BaseModel):
+    run_label: str | None = None
+    runs: list[EvalRunOut] = Field(default_factory=list)

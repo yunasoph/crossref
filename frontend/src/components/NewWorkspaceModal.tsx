@@ -1,16 +1,24 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { client, type Workspace } from "@/lib/client";
-import { CloseIcon } from "./icons";
+import { client, type AuthUser, type Workspace } from "@/lib/client";
+import { CloseIcon, LockIcon } from "./icons";
 
 interface NewWorkspaceModalProps {
   open: boolean;
   onClose: () => void;
   onCreated: (workspace: Workspace, jobId: string) => void;
+  user?: AuthUser | null;
+  onRequestAuth?: () => void;
 }
 
-export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModalProps) {
+export function NewWorkspaceModal({
+  open,
+  onClose,
+  onCreated,
+  user = null,
+  onRequestAuth,
+}: NewWorkspaceModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [sourceMode, setSourceMode] = useState<"link" | "file">("link");
   const [title, setTitle] = useState("");
@@ -125,6 +133,31 @@ export function NewWorkspaceModal({ open, onClose, onCreated }: NewWorkspaceModa
           <CloseIcon width={13} height={13} />
           <span>Close</span>
         </button>
+      </div>
+
+      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[var(--line)] bg-[var(--elevated)] px-3 py-2 text-[12px] text-[var(--mute)]">
+        <span className="inline-flex items-center gap-1.5">
+          <LockIcon width={12} height={12} className={user ? "text-[var(--ok)]" : "text-[var(--mute)]"} />
+          {user ? (
+            <>
+              Saved privately to <strong className="text-[var(--ink)]">{user.displayName}</strong>
+            </>
+          ) : (
+            "Guest workspace (shared list)"
+          )}
+        </span>
+        {!user && onRequestAuth && (
+          <button
+            type="button"
+            onClick={() => {
+              handleClose();
+              onRequestAuth();
+            }}
+            className="font-semibold text-[var(--code)] hover:underline"
+          >
+            Sign in to keep private
+          </button>
+        )}
       </div>
 
       <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3">

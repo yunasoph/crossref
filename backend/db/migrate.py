@@ -26,6 +26,8 @@ EXPECTED_TABLES = (
     "cross_modal_links",
     "code_drift_events",
     "eval_runs",
+    "users",
+    "user_sessions",
 )
 
 EXPECTED_INDEXES = (
@@ -45,6 +47,8 @@ EXPECTED_INDEXES = (
     "idx_cross_links_ws_time",
     "idx_cross_links_chunk",
     "idx_drift_events_ws_time",
+    "idx_user_sessions_token",
+    "idx_workspaces_owner",
 )
 
 

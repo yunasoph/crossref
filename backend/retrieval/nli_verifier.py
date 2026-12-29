@@ -23,6 +23,23 @@ _MAX_NLI_TOKENS = 512
 _MAX_PREMISE_CHARS = 1600
 _VERIFIED_THRESHOLD = 0.70
 _PARTIAL_THRESHOLD = 0.40
+_ANAPHORIC_PREFIXES = (
+    "this ",
+    "these ",
+    "that ",
+    "those ",
+    "it ",
+    "its ",
+    "they ",
+    "their ",
+    "such ",
+    "the mechanism",
+    "the configuration",
+    "the method",
+    "the algorithm",
+    "the theorem",
+    "these roles",
+)
 
 _ABBREVIATIONS = frozenset(
     {
@@ -513,6 +530,20 @@ class OnnxDebertaNliVerifier:
                 if combined:
                     batch_pairs.append((combined, cleaned))
                     pair_meta.append((idx, valid_cites[0]))
+            # For anaphoric follow-up sentences, also score against prev cited premise + current.
+            if idx > 0 and cleaned.lower().startswith(_ANAPHORIC_PREFIXES):
+                prev_cites = parsed[idx - 1][0]
+                if prev_cites:
+                    for prev_lbl in prev_cites:
+                        prev_prem = evidence_by_label.get(prev_lbl, "")
+                        if not prev_prem:
+                            continue
+                        for label in valid_cites:
+                            cur_prem = evidence_by_label.get(label, "")
+                            if not cur_prem or prev_lbl == label:
+                                continue
+                            batch_pairs.append((f"{prev_prem}\n{cur_prem}", cleaned))
+                            pair_meta.append((idx, label))
 
         scored = self.score_pairs(batch_pairs) if batch_pairs else []
         best_by_sentence: dict[int, tuple[str, NliScores]] = {}

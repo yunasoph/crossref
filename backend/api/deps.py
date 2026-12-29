@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, Request, status
 
 from backend.api.rate_limit import SlidingWindowIpRateLimiter
+from backend.auth import hash_session_token
 from backend.config import Settings
 from backend.db.repository import WorkspaceRepository
 from backend.retrieval.encoders import QueryEncoderProtocol
 from backend.retrieval.nli_verifier import NliVerifierProtocol
 from backend.retrieval.reranker import RerankerProtocol
+from backend.schemas import WorkspaceOwnerScope
 from backend.storage.s3 import S3ObjectStorage
 
 JobDispatcher = Callable[[UUID, UUID], Awaitable[None]]
@@ -95,3 +98,75 @@ def require_db_configured(request: Request) -> None:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="DATABASE_URL is not configured on this server.",
         )
+
+
+def extract_bearer_token(request: Request) -> str | None:
+    """Extract a Bearer token from the Authorization header if present."""
+    header = request.headers.get("authorization", "").strip()
+    if not header:
+        return None
+    parts = header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+async def get_optional_current_user(request: Request) -> dict[str, Any] | None:
+    """Resolve the signed-in user from a Bearer token with zero DB hits for guests."""
+    token = extract_bearer_token(request)
+    if not token or not get_app_settings(request).db_configured:
+        return None
+    repo = get_repository(request)
+    return await repo.get_user_by_session_token_hash(hash_session_token(token))
+
+
+def compute_workspace_permissions(
+    ws_row: Mapping[str, Any],
+    current_user: Mapping[str, Any] | None,
+) -> tuple[WorkspaceOwnerScope, bool]:
+    """Compute public-safe owner_scope and can_delete flags without exposing owner UUID."""
+    is_demo = bool(ws_row.get("is_public_demo"))
+    owner_id = ws_row.get("owner_user_id")
+    viewer_id = current_user.get("id") if current_user is not None else None
+    if is_demo:
+        return "showcase", False
+    if owner_id is not None and viewer_id is not None and owner_id == viewer_id:
+        return "personal", True
+    return "community", False
+
+
+async def ensure_workspace_readable(
+    repo: WorkspaceRepository,
+    slug: str,
+    current_user: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Return workspace access metadata or raise 404 if missing or private to another user."""
+    lookup = getattr(repo, "get_workspace_access", None)
+    if callable(lookup):
+        access = await lookup(slug)
+    else:
+        ws = await repo.get_workspace_by_slug(slug)
+        access = (
+            {
+                "id": ws["id"],
+                "is_public_demo": bool(ws.get("is_public_demo")),
+                "owner_user_id": ws.get("owner_user_id"),
+            }
+            if ws is not None
+            else None
+        )
+    if access is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{slug}' was not found.",
+        )
+    is_demo = bool(access.get("is_public_demo"))
+    owner_id = access.get("owner_user_id")
+    viewer_id = current_user.get("id") if current_user is not None else None
+    if not is_demo and owner_id is not None and owner_id != viewer_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{slug}' was not found.",
+        )
+    return dict(access)
