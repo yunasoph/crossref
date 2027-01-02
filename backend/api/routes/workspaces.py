@@ -16,6 +16,7 @@ from backend.api.deps import (
     ensure_workspace_readable,
     get_app_settings,
     get_companion_dispatcher,
+    get_copilot_llm,
     get_job_dispatcher,
     get_optional_current_user,
     get_presigner,
@@ -28,6 +29,10 @@ from backend.api.deps import (
 from backend.api.rate_limit import SlidingWindowIpRateLimiter
 from backend.config import Settings
 from backend.db.repository import WorkspaceRepository
+from backend.pipeline.slide_generator import (
+    delete_generated_slides_for_workspace,
+    generate_slides_for_workspace,
+)
 from backend.retrieval.encoders import QueryEncoderProtocol
 from backend.retrieval.hybrid import execute_hybrid_search
 from backend.retrieval.reranker import RerankerProtocol
@@ -40,6 +45,8 @@ from backend.schemas import (
     CompanionSourceOut,
     CreateWorkspaceRequest,
     CreateWorkspaceResponse,
+    GenerateSlidesRequest,
+    GenerateSlidesResponse,
     VisualFrameListResponse,
     VisualFrameOut,
     WorkspaceDetailResponse,
@@ -303,6 +310,75 @@ async def attach_companion(
         job_id=job_id,
         companion=CompanionSourceOut.model_validate(comp_row),
     )
+
+
+@router.post(
+    "/{slug}/slides/generate",
+    response_model=GenerateSlidesResponse,
+)
+async def generate_workspace_slides(
+    slug: str,
+    request: Request,
+    payload: GenerateSlidesRequest | None = None,
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    settings: Settings = Depends(get_app_settings),  # noqa: B008
+    rate_limiter: SlidingWindowIpRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    encoder: QueryEncoderProtocol = Depends(get_query_encoder),  # noqa: B008
+    copilot_llm: object = Depends(get_copilot_llm),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
+) -> GenerateSlidesResponse:
+    """Synthesize structured, timestamp-aligned slides directly from indexed video content."""
+    await ensure_workspace_readable(repo, slug, current_user)
+    is_signed_in = current_user is not None
+    rate_limiter.enforce(
+        request,
+        bucket="slide_generation",
+        limit=20 * (3 if is_signed_in else 1),
+        enabled=settings.rate_limit_enabled,
+        subject_key=f"user:{current_user['id']}" if is_signed_in else None,
+    )
+    regenerate = bool(payload.regenerate) if payload is not None else False
+    try:
+        result = await generate_slides_for_workspace(
+            slug=slug,
+            repo=repo,
+            encoder=encoder,
+            llm=copilot_llm,
+            regenerate=regenerate,
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return GenerateSlidesResponse.model_validate(result)
+
+
+@router.delete(
+    "/{slug}/slides/generated",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_workspace_generated_slides(
+    slug: str,
+    repo: WorkspaceRepository = Depends(get_repository),  # noqa: B008
+    current_user: dict[str, object] | None = Depends(get_optional_current_user),  # noqa: B008
+) -> Response:
+    """Remove any AI-generated slide deck from a workspace without affecting uploaded PDFs."""
+    await ensure_workspace_readable(repo, slug, current_user)
+    try:
+        await delete_generated_slides_for_workspace(slug=slug, repo=repo)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{slug}/timeline", response_model=WorkspaceTimelineResponse)

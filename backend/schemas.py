@@ -551,3 +551,19 @@ class EvalRunOut(BaseModel):
 class LatestEvalsResponse(BaseModel):
     run_label: str | None = None
     runs: list[EvalRunOut] = Field(default_factory=list)
+
+
+# --- Step 9B: Auto-Generated Slides from Video ---
+
+
+class GenerateSlidesRequest(BaseModel):
+    regenerate: bool = False
+
+
+class GenerateSlidesResponse(BaseModel):
+    workspace_slug: str
+    companion: CompanionSourceOut
+    slide_count: int
+    already_existed: bool = False
+    synthesis_mode: Literal["groq_llm", "deterministic", "cached"]
+    generated_ms: float
