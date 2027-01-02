@@ -58,6 +58,28 @@ export interface SignInInput {
   password: string;
 }
 
+export type SlideLayoutKind = "key_concept" | "diagram_focus" | "code_or_math" | "takeaway";
+
+export type SlideCalloutKind = "equation" | "code" | "metric";
+
+export interface GeneratedSlideSpec {
+  slideNumber: number;
+  totalSlides: number;
+  kicker: string;
+  title: string;
+  subtitle: string;
+  layout: SlideLayoutKind;
+  bullets: string[];
+  calloutKind?: SlideCalloutKind;
+  calloutLabel?: string;
+  calloutText?: string;
+  keyTakeaway?: string;
+  speakerNotes?: string;
+  startSec: number;
+  endSec: number;
+  diagramUrl?: string;
+}
+
 export interface CompanionSource {
   id: string;
   kind: CompanionKind;
@@ -65,6 +87,8 @@ export interface CompanionSource {
   sourceUrl: string;
   status: WorkspacePhase;
   metadata: Record<string, unknown>;
+  isAiGenerated?: boolean;
+  slideCount?: number;
 }
 
 export interface Chapter {
@@ -179,6 +203,7 @@ export interface CompanionDocument {
   pageNumber?: number;
   commitSha?: string;
   chunks: CompanionChunkSpan[];
+  generatedSlide?: GeneratedSlideSpec;
 }
 
 export interface SearchXRay {
@@ -416,6 +441,16 @@ export interface CrossRefClient {
     input: AttachCompanionInput,
     onUploadProgress?: UploadProgressCallback,
   ): Promise<{ companion: CompanionSource; jobId: string }>;
+  generateSlides(
+    slug: string,
+    options?: { regenerate?: boolean },
+  ): Promise<{
+    companion: CompanionSource;
+    slideCount: number;
+    alreadyExisted: boolean;
+    generatedMs: number;
+  }>;
+  deleteGeneratedSlides(slug: string): Promise<void>;
   getTimeline(slug: string): Promise<WorkspaceTimeline | null>;
   listFrames(slug: string, kind?: FrameKind): Promise<VisualFrame[]>;
   listDrift(slug: string): Promise<DriftAlert[]>;

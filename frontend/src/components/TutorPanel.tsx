@@ -87,15 +87,19 @@ export function TutorPanel({
   const abortRef = useRef<AbortController | null>(null);
   const turnSeqRef = useRef(0);
   const lastQueuedIdRef = useRef<number | null>(null);
+  const prevSlugRef = useRef<string>(workspaceSlug);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
   const localInputRef = useRef<HTMLInputElement>(null);
   const resolvedInputRef = inputRef ?? localInputRef;
 
   const isStreaming = turns.some((t) => t.streaming);
 
-  // Reset conversation cleanly when switching workspaces.
+  // Reset conversation cleanly only when switching to a different workspace.
   useEffect(() => {
+    if (prevSlugRef.current === workspaceSlug) return;
+    prevSlugRef.current = workspaceSlug;
     abortRef.current?.abort();
+    lastQueuedIdRef.current = null;
     setTurns([]);
     setExpandedTurnId(null);
     setHoveredCite(null);
