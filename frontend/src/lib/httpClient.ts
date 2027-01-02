@@ -18,6 +18,7 @@ import type {
   DriftKind,
   FollowAlongCue,
   FrameKind,
+  GeneratedSlideSpec,
   JobEventHandlers,
   Modality,
   NewWorkspaceInput,
@@ -28,6 +29,8 @@ import type {
   ServiceStatus,
   SignInInput,
   SignUpInput,
+  SlideCalloutKind,
+  SlideLayoutKind,
   TraceSpan,
   UploadProgressCallback,
   VisualFrame,
@@ -236,6 +239,7 @@ interface WireCompanionItem {
     end_pos: number;
     content: string;
     preview_image_url?: string | null;
+    metadata?: Record<string, unknown>;
   }>;
 }
 
@@ -371,13 +375,68 @@ function mapCompanionKind(kind: string): CompanionKind {
 }
 
 function toCompanionSource(wire: WireCompanion): CompanionSource {
+  const metadata = wire.metadata ?? {};
+  const isAiGenerated =
+    wire.source_type === "pdf" &&
+    (wire.source_url === "generated://video-slides" || metadata.origin === "ai_generated");
+  const rawCount = metadata.slide_count;
+  const slideCount = typeof rawCount === "number" && rawCount > 0 ? rawCount : undefined;
   return {
     id: wire.id,
     kind: mapCompanionKind(wire.source_type),
     title: wire.title,
     sourceUrl: wire.source_url,
     status: mapPhase(wire.status),
-    metadata: wire.metadata ?? {},
+    metadata,
+    isAiGenerated,
+    slideCount,
+  };
+}
+
+function parseGeneratedSlide(
+  chunk: NonNullable<WireCompanionItem["chunks"]>[number] | undefined,
+  fallbackPreviewUrl: string | undefined,
+): GeneratedSlideSpec | undefined {
+  if (!chunk || !chunk.metadata || chunk.metadata.origin !== "ai_generated") {
+    return undefined;
+  }
+  const m = chunk.metadata;
+  const slideNumber = Number(m.page_number ?? chunk.start_pos ?? 1) || 1;
+  const totalSlides = Number(m.total_slides ?? slideNumber) || slideNumber;
+  const layoutRaw = String(m.layout ?? "key_concept");
+  const layout: SlideLayoutKind =
+    layoutRaw === "diagram_focus" ||
+    layoutRaw === "code_or_math" ||
+    layoutRaw === "takeaway"
+      ? layoutRaw
+      : "key_concept";
+  const calloutKindRaw = typeof m.callout_kind === "string" ? m.callout_kind : undefined;
+  const calloutKind: SlideCalloutKind | undefined =
+    calloutKindRaw === "equation" ||
+    calloutKindRaw === "code" ||
+    calloutKindRaw === "metric"
+      ? calloutKindRaw
+      : undefined;
+  const bullets = Array.isArray(m.bullets)
+    ? m.bullets.filter((b): b is string => typeof b === "string" && b.trim().length > 0)
+    : [];
+  const diagramUrl = chunk.preview_image_url ?? fallbackPreviewUrl;
+  return {
+    slideNumber,
+    totalSlides,
+    kicker: String(m.kicker ?? "KEY CONCEPT"),
+    title: String(chunk.title_or_symbol ?? `Slide ${slideNumber}`),
+    subtitle: String(m.subtitle ?? ""),
+    layout,
+    bullets,
+    calloutKind,
+    calloutLabel: typeof m.callout_label === "string" ? m.callout_label : undefined,
+    calloutText: typeof m.callout_text === "string" ? m.callout_text : undefined,
+    keyTakeaway: typeof m.key_takeaway === "string" ? m.key_takeaway : undefined,
+    speakerNotes: typeof m.speaker_notes === "string" ? m.speaker_notes : undefined,
+    startSec: Number(m.start_sec ?? 0) || 0,
+    endSec: Number(m.end_sec ?? 0) || 0,
+    diagramUrl: diagramUrl ?? undefined,
   };
 }
 
@@ -903,6 +962,55 @@ export function createHttpClient(): CrossRefClient {
       };
     },
 
+    async generateSlides(
+      slug: string,
+      options?: { regenerate?: boolean },
+    ): Promise<{
+      companion: CompanionSource;
+      slideCount: number;
+      alreadyExisted: boolean;
+      generatedMs: number;
+    }> {
+      const res = await fetch(
+        `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/slides/generate`,
+        {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ regenerate: Boolean(options?.regenerate) }),
+          cache: "no-store",
+        },
+      );
+      if (!res.ok) {
+        throw new Error(await readErrorMessage(res, "Could not generate slides from video."));
+      }
+      const data = (await res.json()) as {
+        companion: WireCompanion;
+        slide_count: number;
+        already_existed?: boolean;
+        generated_ms?: number;
+      };
+      return {
+        companion: toCompanionSource(data.companion),
+        slideCount: Number(data.slide_count ?? 0),
+        alreadyExisted: Boolean(data.already_existed),
+        generatedMs: Number(data.generated_ms ?? 0),
+      };
+    },
+
+    async deleteGeneratedSlides(slug: string): Promise<void> {
+      const res = await fetch(
+        `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/slides/generated`,
+        {
+          method: "DELETE",
+          headers: authHeaders(),
+          cache: "no-store",
+        },
+      );
+      if (!res.ok && res.status !== 204) {
+        throw new Error(await readErrorMessage(res, "Could not remove generated slides."));
+      }
+    },
+
     async getTimeline(slug: string): Promise<WorkspaceTimeline | null> {
       const res = await fetch(
         `${BASE_URL}/api/v1/workspaces/${encodeURIComponent(slug)}/timeline`,
@@ -982,6 +1090,10 @@ export function createHttpClient(): CrossRefClient {
         content: c.content,
         previewImageUrl: c.preview_image_url ?? undefined,
       }));
+      const generatedSlide = parseGeneratedSlide(
+        wire.chunks?.[0],
+        wire.preview_image_url ?? undefined,
+      );
       return {
         slug: wire.workspace_slug,
         sourceId: wire.source_id,
@@ -994,6 +1106,7 @@ export function createHttpClient(): CrossRefClient {
         pageNumber: wire.page_number ?? undefined,
         commitSha: wire.commit_sha ?? undefined,
         chunks,
+        generatedSlide,
       };
     },
 

@@ -322,7 +322,7 @@
 
 .cr-stage-with-tutor {
   display: grid;
-  grid-template-columns: minmax(0, 0.96fr) 72px minmax(0, 1.04fr) 360px;
+  grid-template-columns: minmax(0, 0.85fr) 60px minmax(0, 1.15fr) 320px;
   gap: 0;
   position: relative;
   margin-top: 16px;
@@ -330,18 +330,18 @@
 }
 
 .cr-stage-with-tutor .cr-knot {
-  width: 72px;
+  width: 60px;
 }
 
 .cr-tutor-docked {
-  margin-left: 14px;
+  margin-left: 12px;
 }
 
 .cr-pane-tutor {
   border-top: 3px solid var(--code);
 }
 
-@media (max-width: 1339px) {
+@media (max-width: 1180px) {
   .cr-stage-with-tutor {
     grid-template-columns: minmax(0, 1fr) 80px minmax(0, 1.06fr);
   }

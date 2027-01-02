@@ -906,6 +906,56 @@ class WorkspaceRepository:
 
         return dict(ws), dict(comp), job["id"]
 
+    async def create_ready_companion_source(
+        self,
+        workspace_id: UUID,
+        *,
+        source_type: str,
+        title: str,
+        source_url: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Insert a READY companion_sources row with optional metadata JSON."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO companion_sources (
+                        workspace_id, source_type, title, source_url, metadata, status
+                    )
+                    VALUES (%s, %s, %s, %s, %s, 'READY')
+                    RETURNING
+                        id, workspace_id, source_type, title, source_url,
+                        metadata, status, created_at;
+                    """,
+                    (workspace_id, source_type, title, source_url, Jsonb(metadata or {})),
+                )
+                row = await cur.fetchone()
+            await conn.commit()
+        if row is None:
+            raise RuntimeError("Failed to insert READY companion_sources row.")
+        return dict(row)
+
+    async def delete_companion_source(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+    ) -> bool:
+        """Delete a companion_sources row (cascading chunks and links)."""
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    DELETE FROM companion_sources
+                    WHERE workspace_id = %s AND id = %s
+                    RETURNING id;
+                    """,
+                    (workspace_id, source_id),
+                )
+                deleted = await cur.fetchone()
+            await conn.commit()
+        return deleted is not None
+
     async def list_companion_sources(self, workspace_id: UUID) -> list[dict[str, Any]]:
         """List all companion sources attached to a workspace."""
         async with self._pool.connection() as conn:
@@ -991,7 +1041,7 @@ class WorkspaceRepository:
 
                 await cur.execute(
                     """
-                    SELECT id, timestamp_sec, frame_type, caption, ocr_text,
+                    SELECT id, timestamp_sec, frame_url, frame_type, caption, ocr_text,
                            detected_symbols, detected_files,
                            text_embedding::text AS text_embedding
                     FROM visual_frames

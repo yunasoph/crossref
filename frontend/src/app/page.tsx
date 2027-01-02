@@ -78,6 +78,8 @@ export default function HomePage() {
   const [lens, setLens] = useState<StudioLens>("video");
   const [dockedTutorOpen, setDockedTutorOpen] = useState(false);
   const [queuedPrompt, setQueuedPrompt] = useState<TutorQuickPrompt | null>(null);
+  const [generatingSlides, setGeneratingSlides] = useState(false);
+  const [slideGenError, setSlideGenError] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
   const [newWsOpen, setNewWsOpen] = useState(false);
@@ -104,6 +106,8 @@ export default function HomePage() {
     setActiveHitId(undefined);
     setStatusNote("");
     setQueuedPrompt(null);
+    setSlideGenError(null);
+    setGeneratingSlides(false);
     lensSeededForSlugRef.current = "";
   }, [studio.selectedSlug]);
 
@@ -286,6 +290,32 @@ export default function HomePage() {
     });
   }
 
+  const handleGenerateSlides = useCallback(
+    async (regenerate = false) => {
+      if (!studio.selectedSlug || studio.activeWorkspace?.phase !== "ready") return;
+      setGeneratingSlides(true);
+      setSlideGenError(null);
+      setStatusNote(regenerate ? "Regenerating slides from video…" : "Generating slides from video…");
+      try {
+        const res = await client.generateSlides(studio.selectedSlug, { regenerate });
+        await studio.reloadTimelineInPlace(studio.selectedSlug);
+        setLens("slides");
+        setStatusNote(
+          res.alreadyExisted
+            ? `Loaded ${res.slideCount} cached AI slides`
+            : `Generated ${res.slideCount} slides from video`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not generate slides from video.";
+        setSlideGenError(msg);
+        setStatusNote("");
+      } finally {
+        setGeneratingSlides(false);
+      }
+    },
+    [studio],
+  );
+
   function openAttachFor(kind: CompanionKind) {
     setAttachInitialKind(kind);
     setAttachOpen(true);
@@ -374,9 +404,12 @@ export default function HomePage() {
     if (!studio.timeline || studio.timeline.phase !== "ready") return null;
     if (lens === "slides" && studio.activePdfCue) {
       const num = studio.activePdfCue.locator.replace(/^page:/i, "");
+      const heading = studio.activePdfCue.symbolOrTitle;
       return {
         label: `Explain Slide ${num}`,
-        prompt: `Explain Slide ${num} clearly in plain language.`,
+        prompt: heading
+          ? `Explain Slide ${num} (${heading}) clearly in plain language.`
+          : `Explain Slide ${num} clearly in plain language.`,
         scope: "pdf" as SearchScope,
       };
     }
@@ -727,7 +760,7 @@ export default function HomePage() {
           {lens === "video"
             ? "Search any moment · AI Tutor synced beside the player"
             : lens === "slides"
-              ? "Auto-synced PDF slides · non-blocking docked Tutor"
+              ? "Upload PDF or auto-generate slides · non-blocking docked Tutor"
               : "Live AST code follow-along & drift alerts · non-blocking docked Tutor"}
         </span>
       </div>
@@ -786,6 +819,9 @@ export default function HomePage() {
               loadingDocKey={studio.loadingDocKey}
               onSeekTo={studio.seekTo}
               onOpenAttachKind={openAttachFor}
+              onGenerateSlides={handleGenerateSlides}
+              generatingSlides={generatingSlides}
+              slideGenError={slideGenError}
               tutorOpen={dockedTutorOpen}
               onToggleTutor={() => setDockedTutorOpen((prev) => !prev)}
               onAskTutorAboutCurrent={askTutorPrompt}

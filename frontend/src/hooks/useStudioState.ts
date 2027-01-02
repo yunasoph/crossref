@@ -158,6 +158,34 @@ export function useStudioState() {
     }
   }, []);
 
+  const reloadTimelineInPlace = useCallback(
+    async (slug?: string) => {
+      const targetSlug = slug || selectedSlug;
+      if (!targetSlug) return;
+      const [items, tl] = await Promise.all([
+        client.listWorkspaces().catch(() => null),
+        client.getTimeline(targetSlug),
+      ]);
+      if (items) {
+        setWorkspaces(items);
+      }
+      if (targetSlug === selectedSlug) {
+        setTimeline(tl);
+        setManualTarget(null);
+        setFollowAlongPaused(false);
+        setDocCache((prev) => {
+          const next: Record<string, CompanionDocument> = {};
+          const prefix = `${targetSlug}::`;
+          for (const [key, val] of Object.entries(prev)) {
+            if (!key.startsWith(prefix)) next[key] = val;
+          }
+          return next;
+        });
+      }
+    },
+    [selectedSlug],
+  );
+
   useEffect(() => {
     if (selectedSlug && status.ready) {
       void loadWorkspaceDetail(selectedSlug);
@@ -394,5 +422,6 @@ export function useStudioState() {
     watchJob,
     refreshHealthAndWorkspaces,
     loadWorkspaceDetail,
+    reloadTimelineInPlace,
   };
 }

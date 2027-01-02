@@ -468,6 +468,56 @@ class FakeWorkspaceRepository:
         ws["latest_job"] = job
         return ws, comp, job_id
 
+    async def create_ready_companion_source(
+        self,
+        workspace_id: UUID,
+        *,
+        source_type: str,
+        title: str,
+        source_url: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ws = await self.get_workspace_by_id(workspace_id)
+        if ws is None:
+            raise RuntimeError(f"Workspace '{workspace_id}' was not found.")
+        comp = {
+            "id": uuid4(),
+            "workspace_id": workspace_id,
+            "source_type": source_type,
+            "title": title,
+            "source_url": source_url,
+            "metadata": dict(metadata or {}),
+            "status": "READY",
+            "created_at": datetime.now(UTC),
+        }
+        ws["companions"].append(comp)
+        return dict(comp)
+
+    async def delete_companion_source(
+        self,
+        workspace_id: UUID,
+        source_id: UUID,
+    ) -> bool:
+        ws = await self.get_workspace_by_id(workspace_id)
+        if ws is None:
+            return False
+        before = len(ws["companions"])
+        ws["companions"] = [c for c in ws["companions"] if c["id"] != source_id]
+        if len(ws["companions"]) == before:
+            return False
+        removed_chunks = self._companion_chunks.pop(source_id, [])
+        removed_chunk_ids = {ch["id"] for ch in removed_chunks}
+        self._drift_events.pop(source_id, None)
+        if removed_chunk_ids:
+            for key in list(self._cross_links.keys()):
+                if key[0] == workspace_id:
+                    self._cross_links[key] = [
+                        lnk
+                        for lnk in self._cross_links[key]
+                        if lnk.get("companion_chunk_id") not in removed_chunk_ids
+                    ]
+        return True
+
     async def list_companion_sources(self, workspace_id: UUID) -> list[dict[str, Any]]:
         ws = await self.get_workspace_by_id(workspace_id)
         return list(ws["companions"]) if ws is not None else []
@@ -516,6 +566,7 @@ class FakeWorkspaceRepository:
             {
                 "id": f["id"],
                 "timestamp_sec": f["timestamp_sec"],
+                "frame_url": f["frame_url"],
                 "frame_type": f["frame_type"],
                 "caption": f["caption"],
                 "ocr_text": f["ocr_text"],
