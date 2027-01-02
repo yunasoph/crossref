@@ -111,3 +111,34 @@ export function highlightTerms(
     .filter((p) => p.length > 0)
     .map((p) => ({ text: p, hit: lowerSet.has(p.toLowerCase()) }));
 }
+
+export function formatFriendlyCitation(
+  rawCitation: string,
+  hit?: { modality?: string; startSec?: number; locator?: string },
+): string {
+  const inner = rawCitation.trim().replace(/^\[+|\]+$/g, "");
+  const videoMatch = inner.match(/^video:(\d+(?:\.\d+)?)$/i);
+  if (videoMatch) {
+    return formatClock(Number(videoMatch[1]));
+  }
+  if (/^frame:/i.test(inner)) {
+    if (hit?.startSec !== undefined && Number.isFinite(hit.startSec)) {
+      return `Frame · ${formatClock(hit.startSec)}`;
+    }
+    return "Frame";
+  }
+  const pdfMatch = inner.match(/^pdf:p(?:age:)?(\d+)$/i);
+  if (pdfMatch) {
+    return `Slide ${pdfMatch[1]}`;
+  }
+  const codeMatch = inner.match(/^code:(.+?):(\d+)(?:-\d+)?$/i);
+  if (codeMatch) {
+    const file = codeMatch[1].split("/").pop() || codeMatch[1];
+    return `${file}:${codeMatch[2]}`;
+  }
+  const codeFileOnly = inner.match(/^code:(.+)$/i);
+  if (codeFileOnly) {
+    return codeFileOnly[1].split("/").pop() || codeFileOnly[1];
+  }
+  return inner || rawCitation;
+}
