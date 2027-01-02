@@ -2,22 +2,29 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
-  Chapter,
   CompanionDocument,
+  CompanionKind,
   DriftAlert,
   FollowAlongCue,
+  SearchScope,
   WorkspaceTimeline,
 } from "@/lib/client";
 import type { ManualCompanionTarget } from "@/hooks/useStudioState";
 import { formatClock, formatPct } from "@/lib/format";
 import { tokenizeCodeLine } from "@/lib/syntax";
-import { AlertIcon, CheckCircleIcon, CodeIcon, FileTextIcon, PlusIcon, RefreshIcon } from "./icons";
-
-type PaneTab = "auto" | "chapters" | "pdf" | "code";
+import {
+  AlertIcon,
+  CheckCircleIcon,
+  CodeIcon,
+  FileTextIcon,
+  PlusIcon,
+  RefreshIcon,
+  SparklesIcon,
+} from "./icons";
 
 interface FollowAlongPaneProps {
+  mode: "slides" | "repo";
   timeline: WorkspaceTimeline | null;
-  activeChapter: Chapter | null;
   activePdfCue: FollowAlongCue | null;
   activeCodeCue: FollowAlongCue | null;
   manualTarget: ManualCompanionTarget | null;
@@ -29,8 +36,12 @@ interface FollowAlongPaneProps {
   docCache: Record<string, CompanionDocument>;
   loadingDocKey: string | null;
   onSeekTo: (sec: number) => void;
-  onQuickSearch: (term: string) => void;
-  onOpenAttach: () => void;
+  onOpenAttachKind: (kind: CompanionKind) => void;
+  tutorOpen: boolean;
+  onToggleTutor: () => void;
+  onAskTutorAboutCurrent: (question: string, scope?: SearchScope) => void;
+  showcaseSuggestion?: { slug: string; title: string } | null;
+  onSelectShowcaseSlug?: (slug: string) => void;
 }
 
 const TOKEN_CLASS: Record<string, string> = {
@@ -59,8 +70,8 @@ function driftBadgeMeta(status: DriftAlert["status"]): {
 }
 
 export function FollowAlongPane({
+  mode,
   timeline,
-  activeChapter,
   activePdfCue,
   activeCodeCue,
   manualTarget,
@@ -72,10 +83,13 @@ export function FollowAlongPane({
   docCache,
   loadingDocKey,
   onSeekTo,
-  onQuickSearch,
-  onOpenAttach,
+  onOpenAttachKind,
+  tutorOpen,
+  onToggleTutor,
+  onAskTutorAboutCurrent,
+  showcaseSuggestion = null,
+  onSelectShowcaseSlug,
 }: FollowAlongPaneProps) {
-  const [tabPref, setTabPref] = useState<PaneTab>("auto");
   const [pdfZoomed, setPdfZoomed] = useState(false);
   const [showAllDrift, setShowAllDrift] = useState(false);
   const codePreRef = useRef<HTMLPreElement>(null);
@@ -84,29 +98,11 @@ export function FollowAlongPane({
   const hasPdf = Boolean(timeline?.companions.some((c) => c.kind === "pdf"));
   const hasCode = Boolean(timeline?.companions.some((c) => c.kind === "code"));
 
-  // Reset tab preference when switching workspaces.
   useEffect(() => {
-    setTabPref("auto");
     setShowAllDrift(false);
     setPdfZoomed(false);
-  }, [timeline?.slug]);
+  }, [timeline?.slug, mode]);
 
-  const effectiveTab: "chapters" | "pdf" | "code" = useMemo(() => {
-    if (manualTarget) {
-      if (manualTarget.kind === "code" && hasCode) return "code";
-      if (manualTarget.kind === "pdf" && hasPdf) return "pdf";
-    }
-    if (tabPref !== "auto") {
-      if (tabPref === "pdf" && !hasPdf) return "chapters";
-      if (tabPref === "code" && !hasCode) return "chapters";
-      return tabPref;
-    }
-    if (hasCode) return "code";
-    if (hasPdf) return "pdf";
-    return "chapters";
-  }, [manualTarget, tabPref, hasCode, hasPdf]);
-
-  // Distinct code files and PDF pages known from followAlong & drift events.
   const codeFiles = useMemo(() => {
     if (!timeline) return [];
     const seen = new Map<string, { sourceId: string; locator: string }>();
@@ -192,9 +188,8 @@ export function FollowAlongPane({
   const hlStart = activeCodeTarget?.highlightStart ?? 0;
   const hlEnd = activeCodeTarget?.highlightEnd ?? 0;
 
-  // Auto-scroll highlighted AST lines into view when Follow-Along is synced.
   useEffect(() => {
-    if (followAlongPaused || effectiveTab !== "code" || !codePreRef.current || hlStart <= 0) return;
+    if (followAlongPaused || mode !== "repo" || !codePreRef.current || hlStart <= 0) return;
     const row = codePreRef.current.querySelector<HTMLDivElement>(`[data-line="${hlStart}"]`);
     if (row) {
       autoScrollRef.current = true;
@@ -203,7 +198,7 @@ export function FollowAlongPane({
         autoScrollRef.current = false;
       }, 450);
     }
-  }, [followAlongPaused, effectiveTab, hlStart, codeDoc?.locator]);
+  }, [followAlongPaused, mode, hlStart, codeDoc?.locator]);
 
   const fileDriftAlerts = useMemo(() => {
     if (!timeline || !activeCodeTarget) return [];
@@ -225,175 +220,200 @@ export function FollowAlongPane({
     [timeline],
   );
 
-  const breadcrumb =
-    effectiveTab === "code" && activeCodeTarget
-      ? `${activeCodeTarget.locator}${hlStart > 0 ? ` · lines ${hlStart}–${hlEnd || hlStart}` : ""}`
-      : effectiveTab === "pdf" && activePdfTarget
-        ? `Page ${activePdfTarget.locator.replace(/^page:/i, "")}`
-        : activeChapter
-          ? `Chapter ${activeChapter.index + 1}`
-          : "Follow-Along";
-
   const currentPdfIdx = pdfPages.findIndex((p) => p.locator === activePdfTarget?.locator);
+  const currentPdfNum = activePdfTarget
+    ? activePdfTarget.locator.replace(/^page:/i, "")
+    : "";
+
+  const headerTitle =
+    mode === "slides"
+      ? hasPdf && currentPdfNum
+        ? `Slide ${currentPdfNum}${pdfPages.length > 0 ? ` of ${pdfPages.length}` : ""}`
+        : "Slides"
+      : hasCode && activeCodeTarget
+        ? `${activeCodeTarget.locator}${hlStart > 0 ? (hlEnd > hlStart ? ` · L${hlStart}–${hlEnd}` : ` · L${hlStart}`) : ""}`
+        : "Repository";
+
+  function handleExplainCurrent() {
+    if (mode === "slides" && currentPdfNum) {
+      const heading = pdfDoc?.chunks[0]?.titleOrSymbol ?? `Slide ${currentPdfNum}`;
+      onAskTutorAboutCurrent(
+        `Explain Slide ${currentPdfNum} (${heading}) clearly in plain language.`,
+        "pdf",
+      );
+      return;
+    }
+    if (mode === "repo" && activeCodeTarget) {
+      const lineRange = hlStart > 0 ? ` lines ${hlStart}-${hlEnd || hlStart}` : "";
+      onAskTutorAboutCurrent(
+        `Explain what ${activeCodeTarget.locator}${lineRange} does in simple terms and note if anything changed since the video.`,
+        "github",
+      );
+    }
+  }
+
+  const canExplain = (mode === "slides" && hasPdf && Boolean(pdfDoc)) || (mode === "repo" && hasCode && Boolean(codeDoc));
 
   return (
     <article className="cr-pane cr-pane-source relative flex flex-col">
-      {/* Header Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-3 py-2.5">
-        <div className="flex items-center gap-1" role="tablist" aria-label="Follow-along mode">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={effectiveTab === "chapters"}
-            onClick={() => setTabPref("chapters")}
-            className="cr-seg-btn !px-2.5 !py-1 !text-[12px]"
-          >
-            Chapters
-          </button>
-          {hasPdf && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveTab === "pdf"}
-              onClick={() => setTabPref("pdf")}
-              className="cr-seg-btn inline-flex items-center gap-1 !px-2.5 !py-1 !text-[12px]"
-            >
-              <FileTextIcon width={12} height={12} />
-              <span>Slides</span>
-            </button>
+      {/* Focused Mode Header */}
+      <div className="flex h-[46px] flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-3.5">
+        <div className="flex min-w-0 items-center gap-2">
+          {mode === "slides" ? (
+            <FileTextIcon width={14} height={14} style={{ color: "var(--pdf)" }} />
+          ) : (
+            <CodeIcon width={14} height={14} style={{ color: "var(--code)" }} />
           )}
-          {hasCode && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveTab === "code"}
-              onClick={() => setTabPref("code")}
-              className="cr-seg-btn inline-flex items-center gap-1 !px-2.5 !py-1 !text-[12px]"
-            >
-              <CodeIcon width={12} height={12} />
-              <span>Code</span>
-            </button>
-          )}
+          <span className="truncate font-mono text-[12.5px] font-semibold text-[var(--ink)]">
+            {headerTitle}
+          </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
+          {canExplain && (
+            <button
+              type="button"
+              onClick={handleExplainCurrent}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[color-mix(in_srgb,var(--code)_36%,var(--line))] bg-[color-mix(in_srgb,var(--code)_9%,var(--panel))] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--code)] transition-colors hover:bg-[color-mix(in_srgb,var(--code)_15%,var(--panel))]"
+            >
+              <SparklesIcon width={11} height={11} />
+              <span>{mode === "slides" ? "Explain slide" : "Explain code"}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            aria-pressed={tutorOpen}
+            onClick={onToggleTutor}
+            className={`cr-seg-btn inline-flex items-center gap-1 !px-2.5 !py-1 !text-[11.5px]`}
+            title="Show or hide the non-blocking AI Tutor beside this view (Ctrl/Cmd + J)"
+          >
+            <SparklesIcon width={11} height={11} />
+            <span className="hidden sm:inline">Tutor</span>
+          </button>
+
           {timeline && (
             <button
               type="button"
-              onClick={onOpenAttach}
+              onClick={() => onOpenAttachKind(mode === "slides" ? "pdf" : "code")}
               className="cr-control inline-flex items-center gap-1 !px-2 !py-1 !text-[11.5px]"
-              title="Attach a PDF or GitHub repository to this workspace"
+              title={mode === "slides" ? "Upload or link PDF slides" : "Attach a GitHub repository"}
             >
-              <PlusIcon width={12} height={12} />
-              <span>Attach</span>
+              <PlusIcon width={11} height={11} />
+              <span className="hidden md:inline">{mode === "slides" ? "PDF" : "Repo"}</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* Locator & Switcher Bar */}
-      {timeline && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--elevated)] px-3.5 py-2 font-mono text-[12px]">
-          <span className="truncate font-semibold text-[var(--ink)]">{breadcrumb}</span>
+      {/* Sub-Toolbar for File / Slide Navigation */}
+      {timeline && mode === "repo" && hasCode && codeFiles.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--elevated)] px-3.5 py-2 text-[12px]">
+          <select
+            aria-label="Select repository file"
+            value={activeCodeTarget?.locator ?? ""}
+            onChange={(e) => {
+              const found = codeFiles.find((f) => f.locator === e.target.value);
+              if (found) {
+                onSelectTarget({
+                  sourceId: found.sourceId,
+                  locator: found.locator,
+                  kind: "code",
+                });
+              }
+            }}
+            className="cr-control !py-0.5 !text-[11.5px] font-mono"
+          >
+            {codeFiles.map((f) => (
+              <option key={f.locator} value={f.locator}>
+                {f.locator}
+              </option>
+            ))}
+          </select>
 
-          {effectiveTab === "code" && codeFiles.length > 0 && (
-            <div className="flex items-center gap-1.5 font-sans">
-              <select
-                aria-label="Select repository file"
-                value={activeCodeTarget?.locator ?? ""}
-                onChange={(e) => {
-                  const found = codeFiles.find((f) => f.locator === e.target.value);
-                  if (found) {
-                    onSelectTarget({
-                      sourceId: found.sourceId,
-                      locator: found.locator,
-                      kind: "code",
-                    });
-                  }
-                }}
-                className="cr-control !py-0.5 !text-[11.5px] font-mono"
-              >
-                {codeFiles.map((f) => (
-                  <option key={f.locator} value={f.locator}>
-                    {f.locator}
-                  </option>
-                ))}
-              </select>
-              {allNonExactDrift.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllDrift((prev) => !prev)}
-                  className="cr-badge cr-badge-warn cursor-pointer"
-                >
-                  <AlertIcon width={11} height={11} />
-                  <span>Drift ({allNonExactDrift.length})</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {effectiveTab === "pdf" && pdfPages.length > 0 && (
-            <div className="flex items-center gap-1 font-sans">
-              <button
-                type="button"
-                disabled={currentPdfIdx <= 0}
-                onClick={() => {
-                  const prev = pdfPages[currentPdfIdx - 1];
-                  if (prev) {
-                    onSelectTarget({
-                      sourceId: prev.sourceId,
-                      locator: prev.locator,
-                      kind: "pdf",
-                    });
-                  }
-                }}
-                className="cr-control !px-2 !py-0.5 !text-[11px]"
-              >
-                Prev
-              </button>
-              <button
-                type="button"
-                disabled={currentPdfIdx < 0 || currentPdfIdx >= pdfPages.length - 1}
-                onClick={() => {
-                  const next = pdfPages[currentPdfIdx + 1];
-                  if (next) {
-                    onSelectTarget({
-                      sourceId: next.sourceId,
-                      locator: next.locator,
-                      kind: "pdf",
-                    });
-                  }
-                }}
-                className="cr-control !px-2 !py-0.5 !text-[11px]"
-              >
-                Next
-              </button>
-              <button
-                type="button"
-                onClick={() => setPdfZoomed((z) => !z)}
-                className="cr-control !px-2 !py-0.5 !text-[11px]"
-              >
-                {pdfZoomed ? "Fit" : "Zoom"}
-              </button>
-            </div>
+          {allNonExactDrift.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAllDrift((prev) => !prev)}
+              className="cr-badge cr-badge-warn cursor-pointer"
+            >
+              <AlertIcon width={11} height={11} />
+              <span>Drift ({allNonExactDrift.length})</span>
+            </button>
           )}
         </div>
       )}
 
+      {timeline && mode === "slides" && hasPdf && pdfPages.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--elevated)] px-3.5 py-2 text-[11.5px]">
+          {activePdfCue ? (
+            <span className="text-[var(--mute)]">
+              Synced to{" "}
+              <strong className="font-mono text-[var(--ink)]">
+                {formatClock(activePdfCue.startSec)}
+              </strong>{" "}
+              <span className="ml-1 text-[var(--ok)]">· {formatPct(activePdfCue.score)}</span>
+            </span>
+          ) : (
+            <span className="text-[var(--mute)]">Aligned to playback</span>
+          )}
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={currentPdfIdx <= 0}
+              onClick={() => {
+                const prev = pdfPages[currentPdfIdx - 1];
+                if (prev) {
+                  onSelectTarget({
+                    sourceId: prev.sourceId,
+                    locator: prev.locator,
+                    kind: "pdf",
+                  });
+                }
+              }}
+              className="cr-control !px-2 !py-0.5 !text-[11px]"
+            >
+              Prev
+            </button>
+            <button
+              type="button"
+              disabled={currentPdfIdx < 0 || currentPdfIdx >= pdfPages.length - 1}
+              onClick={() => {
+                const next = pdfPages[currentPdfIdx + 1];
+                if (next) {
+                  onSelectTarget({
+                    sourceId: next.sourceId,
+                    locator: next.locator,
+                    kind: "pdf",
+                  });
+                }
+              }}
+              className="cr-control !px-2 !py-0.5 !text-[11px]"
+            >
+              Next
+            </button>
+            <button
+              type="button"
+              onClick={() => setPdfZoomed((z) => !z)}
+              className="cr-control !px-2 !py-0.5 !text-[11px]"
+            >
+              {pdfZoomed ? "Fit" : "Zoom"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Floating Resume Sync Pill */}
-      {followAlongPaused && timeline && (
-        <button
-          type="button"
-          onClick={onResumeSync}
-          className="cr-resume-pill"
-        >
+      {followAlongPaused && timeline && ((mode === "slides" && hasPdf) || (mode === "repo" && hasCode)) && (
+        <button type="button" onClick={onResumeSync} className="cr-resume-pill">
           <RefreshIcon width={12} height={12} />
           <span>Resume Sync</span>
         </button>
       )}
 
       {/* Optional All-Drift Popover List */}
-      {showAllDrift && allNonExactDrift.length > 0 && (
+      {mode === "repo" && showAllDrift && allNonExactDrift.length > 0 && (
         <div className="border-b border-[var(--line)] bg-[var(--sunk)] px-3.5 py-2.5">
           <div className="mb-1.5 flex items-center justify-between">
             <strong className="text-[12px] text-[var(--ink)]">Detected code drift events</strong>
@@ -429,7 +449,9 @@ export function FollowAlongPane({
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="font-mono font-semibold text-[var(--ink)]">{ev.videoSymbol}</span>
+                      <span className="font-mono font-semibold text-[var(--ink)]">
+                        {ev.videoSymbol}
+                      </span>
                       {ev.currentSymbol && (
                         <span className="font-mono text-[var(--mute)]">→ {ev.currentSymbol}</span>
                       )}
@@ -446,134 +468,132 @@ export function FollowAlongPane({
         </div>
       )}
 
-      {/* Body Views */}
+      {/* Body */}
       {!timeline ? (
         <div className="flex h-[410px] flex-col items-center justify-center bg-[var(--sunk)] px-6 text-center text-[13.5px] text-[var(--mute)]">
           <p className="m-0 max-w-[34ch]">
-            Topic chapters, synced PDF slides, and syntax-highlighted repository code appear here
-            once a workspace is selected.
+            Select or create a workspace to explore synced slides and repository code.
           </p>
         </div>
-      ) : effectiveTab === "chapters" ? (
-        <div className="flex h-[410px] flex-col gap-2 overflow-y-auto bg-[var(--sunk)] p-3">
-          {timeline.chapters.length === 0 ? (
-            <div className="m-auto text-center text-[13px] text-[var(--mute)]">
-              No chapters indexed yet.
+      ) : mode === "slides" ? (
+        !hasPdf ? (
+          <div className="flex h-[410px] flex-col items-center justify-center gap-3 bg-[var(--sunk)] px-6 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--line)] bg-[var(--panel)] text-[var(--pdf)] shadow-sm">
+              <FileTextIcon width={20} height={20} />
             </div>
-          ) : (
-            timeline.chapters.map((ch) => {
-              const isActive = activeChapter?.id === ch.id;
-              return (
-                <div
-                  key={ch.id}
-                  onClick={() => onSeekTo(ch.startSec)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onSeekTo(ch.startSec);
-                    }
-                  }}
-                  className={`cursor-pointer rounded-xl border p-3 transition-colors ${
-                    isActive
-                      ? "border-[var(--code)] bg-[var(--panel)] shadow-sm"
-                      : "border-[var(--line)] bg-[var(--panel)]/70 hover:border-[color-mix(in_srgb,var(--code)_40%,var(--line))]"
-                  }`}
+            <div>
+              <strong className="block text-[15px] text-[var(--ink)]">
+                Add slides to sync with this video
+              </strong>
+              <p className="m-0 mt-1 max-w-[36ch] text-[13px] leading-[1.5] text-[var(--mute)]">
+                Upload a lecture PDF or paper—pages flip automatically to match what the speaker is
+                explaining.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => onOpenAttachKind("pdf")}
+                className="cr-primary inline-flex items-center gap-1.5 !text-[13px]"
+              >
+                <PlusIcon width={13} height={13} />
+                <span>Upload PDF / Slides</span>
+              </button>
+              {showcaseSuggestion && onSelectShowcaseSlug && (
+                <button
+                  type="button"
+                  onClick={() => onSelectShowcaseSlug(showcaseSuggestion.slug)}
+                  className="cr-control !text-[12.5px]"
                 >
-                  <div className="mb-1 flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[var(--ink)]">
-                      {ch.index + 1}. {ch.title}
-                    </span>
-                    <span className="tabular-nums font-mono text-[11.5px] text-[var(--vid)]">
-                      {formatClock(ch.startSec)}–{formatClock(ch.endSec)}
-                    </span>
+                  Try Slides showcase →
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div
+            className="h-[410px] overflow-auto bg-[var(--sunk)] p-3"
+            onWheel={() => {
+              if (!followAlongPaused) onManualScroll();
+            }}
+          >
+            {loadingDocKey === pdfCacheKey && !pdfDoc ? (
+              <div className="flex h-full items-center justify-center text-[13px] text-[var(--mute)]">
+                Loading slide…
+              </div>
+            ) : pdfDoc ? (
+              <div className="space-y-3">
+                {pdfDoc.previewImageUrl && (
+                  <div className="overflow-auto rounded-lg border border-[var(--line)] bg-white p-1.5 shadow-sm">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={pdfDoc.previewImageUrl}
+                      alt={`${pdfDoc.title} ${pdfDoc.locator}`}
+                      className={`mx-auto block rounded transition-all ${
+                        pdfZoomed ? "w-[155%] max-w-none" : "max-h-[268px] w-auto object-contain"
+                      }`}
+                    />
                   </div>
-                  <p className="m-0 text-[12.5px] leading-[1.5] text-[var(--mute)]">{ch.summary}</p>
-                  {ch.keyConcepts.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1">
-                      {ch.keyConcepts.map((kc) => (
-                        <button
-                          key={kc}
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onQuickSearch(kc);
-                          }}
-                          className="cursor-pointer rounded-full border border-[var(--line)] bg-[var(--sunk)] px-2 py-0.5 text-[11px] text-[var(--mute)] hover:border-[var(--code)] hover:text-[var(--code)]"
-                        >
-                          {kc}
-                        </button>
+                )}
+                <div className="rounded-lg border border-[var(--line)] bg-[var(--panel)] p-3 text-[12.5px] leading-[1.6] text-[var(--ink)]">
+                  {pdfDoc.chunks.length > 0 ? (
+                    <div className="space-y-2">
+                      {pdfDoc.chunks.map((c) => (
+                        <div key={c.id}>
+                          {c.titleOrSymbol && (
+                            <div className="mb-0.5 text-[11.5px] font-semibold text-[var(--pdf)]">
+                              {c.titleOrSymbol}
+                            </div>
+                          )}
+                          <p className="m-0 whitespace-pre-wrap text-[var(--mute)]">{c.content}</p>
+                        </div>
                       ))}
                     </div>
+                  ) : (
+                    <p className="m-0 whitespace-pre-wrap text-[var(--mute)]">{pdfDoc.content}</p>
                   )}
                 </div>
-              );
-            })
-          )}
-        </div>
-      ) : effectiveTab === "pdf" ? (
-        <div
-          className="h-[410px] overflow-auto bg-[var(--sunk)] p-3"
-          onWheel={() => {
-            if (!followAlongPaused) onManualScroll();
-          }}
-        >
-          {loadingDocKey === pdfCacheKey && !pdfDoc ? (
-            <div className="flex h-full items-center justify-center text-[13px] text-[var(--mute)]">
-              Loading PDF page…
-            </div>
-          ) : pdfDoc ? (
-            <div className="space-y-3">
-              {activePdfCue && (
-                <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--mute)]">
-                  <span>
-                    Synced to{" "}
-                    <strong className="font-mono text-[var(--ink)]">
-                      {formatClock(activePdfCue.startSec)}
-                    </strong>
-                  </span>
-                  <span className="cr-badge cr-badge-ok">
-                    {formatPct(activePdfCue.score)} aligned
-                  </span>
-                </div>
-              )}
-              {pdfDoc.previewImageUrl && (
-                <div className="overflow-auto rounded-lg border border-[var(--line)] bg-white p-1.5">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={pdfDoc.previewImageUrl}
-                    alt={`${pdfDoc.title} ${pdfDoc.locator}`}
-                    className={`mx-auto block rounded transition-all ${
-                      pdfZoomed ? "w-[155%] max-w-none" : "max-h-[260px] w-auto object-contain"
-                    }`}
-                  />
-                </div>
-              )}
-              <div className="rounded-lg border border-[var(--line)] bg-[var(--panel)] p-3 text-[12.5px] leading-[1.6] text-[var(--ink)]">
-                {pdfDoc.chunks.length > 0 ? (
-                  <div className="space-y-2">
-                    {pdfDoc.chunks.map((c) => (
-                      <div key={c.id}>
-                        {c.titleOrSymbol && (
-                          <div className="mb-0.5 text-[11.5px] font-semibold text-[var(--pdf)]">
-                            {c.titleOrSymbol}
-                          </div>
-                        )}
-                        <p className="m-0 whitespace-pre-wrap text-[var(--mute)]">{c.content}</p>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="m-0 whitespace-pre-wrap text-[var(--mute)]">{pdfDoc.content}</p>
-                )}
               </div>
-            </div>
-          ) : (
-            <div className="flex h-full items-center justify-center text-[13px] text-[var(--mute)]">
-              No PDF page aligned for this timestamp yet.
-            </div>
-          )}
+            ) : (
+              <div className="flex h-full items-center justify-center text-[13px] text-[var(--mute)]">
+                No slide aligned for this timestamp yet.
+              </div>
+            )}
+          </div>
+        )
+      ) : !hasCode ? (
+        <div className="flex h-[410px] flex-col items-center justify-center gap-3 bg-[var(--sunk)] px-6 text-center">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--line)] bg-[var(--panel)] text-[var(--code)] shadow-sm">
+            <CodeIcon width={20} height={20} />
+          </div>
+          <div>
+            <strong className="block text-[15px] text-[var(--ink)]">
+              Connect a GitHub repository
+            </strong>
+            <p className="m-0 mt-1 max-w-[36ch] text-[13px] leading-[1.5] text-[var(--mute)]">
+              Follow the exact files and functions live as the video plays, and flag any symbols
+              renamed or modified in HEAD.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => onOpenAttachKind("code")}
+              className="cr-primary inline-flex items-center gap-1.5 !text-[13px]"
+            >
+              <PlusIcon width={13} height={13} />
+              <span>Attach GitHub Repo</span>
+            </button>
+            {showcaseSuggestion && onSelectShowcaseSlug && (
+              <button
+                type="button"
+                onClick={() => onSelectShowcaseSlug(showcaseSuggestion.slug)}
+                className="cr-control !text-[12.5px]"
+              >
+                Try Repo showcase →
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="flex flex-col">
@@ -595,21 +615,28 @@ export function FollowAlongPane({
                   <AlertIcon
                     width={14}
                     height={14}
-                    style={{ color: bannerDrift.status === "REMOVED" ? "var(--err)" : "var(--warn)" }}
+                    style={{
+                      color: bannerDrift.status === "REMOVED" ? "var(--err)" : "var(--warn)",
+                    }}
                   />
                 )}
               </span>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className={`cr-badge !text-[10.5px] ${driftBadgeMeta(bannerDrift.status).tone}`}>
+                  <span
+                    className={`cr-badge !text-[10.5px] ${driftBadgeMeta(bannerDrift.status).tone}`}
+                  >
                     {driftBadgeMeta(bannerDrift.status).label}
                   </span>
                   <span className="font-mono font-semibold text-[var(--ink)]">
                     {bannerDrift.videoSymbol}
                   </span>
-                  {bannerDrift.currentSymbol && bannerDrift.currentSymbol !== bannerDrift.videoSymbol && (
-                    <span className="font-mono text-[var(--mute)]">→ {bannerDrift.currentSymbol}</span>
-                  )}
+                  {bannerDrift.currentSymbol &&
+                    bannerDrift.currentSymbol !== bannerDrift.videoSymbol && (
+                      <span className="font-mono text-[var(--mute)]">
+                        → {bannerDrift.currentSymbol}
+                      </span>
+                    )}
                   {bannerDrift.commitSha && (
                     <span className="font-mono text-[11px] text-[var(--mute)]">
                       ({bannerDrift.commitSha.slice(0, 7)})
@@ -637,7 +664,7 @@ export function FollowAlongPane({
             onScroll={() => {
               if (!autoScrollRef.current && !followAlongPaused && codePreRef.current) {
                 if (codePreRef.current.scrollTop > 20) {
-                  // Only pause on deliberate scroll away from auto-scroll
+                  // Only pause on deliberate scroll away from auto-scroll.
                 }
               }
             }}

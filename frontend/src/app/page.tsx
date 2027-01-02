@@ -3,30 +3,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AttachCompanionModal } from "@/components/AttachCompanionModal";
 import { AuthModal } from "@/components/AuthModal";
-import { CopilotDrawer } from "@/components/CopilotDrawer";
 import { EngineHealthPill } from "@/components/EngineHealthPill";
 import { FollowAlongPane } from "@/components/FollowAlongPane";
 import {
   ActivityIcon,
+  CodeIcon,
+  FileTextIcon,
   LayersIcon,
   LockIcon,
   MoonIcon,
   PlusIcon,
   SearchIcon,
-  SparklesIcon,
   SunIcon,
   TrashIcon,
   UserIcon,
+  VideoIcon,
 } from "@/components/icons";
 import { NewWorkspaceModal } from "@/components/NewWorkspaceModal";
 import { RetrievalXRayDrawer } from "@/components/RetrievalXRayDrawer";
 import { SearchResultsSection } from "@/components/SearchResultsSection";
+import { TutorPanel, type TutorQuickPrompt } from "@/components/TutorPanel";
 import { VideoStagePane } from "@/components/VideoStagePane";
 import { VisualStoryboard } from "@/components/VisualStoryboard";
 import { WaterfallModal } from "@/components/WaterfallModal";
 import { useStudioState } from "@/hooks/useStudioState";
 import {
   client,
+  type CompanionKind,
   type CompanionSource,
   type CopilotDriftNote,
   type RetrievalMode,
@@ -35,7 +38,9 @@ import {
   type SearchScope,
   type Workspace,
 } from "@/lib/client";
-import { formatMs } from "@/lib/format";
+import { formatClock, formatMs } from "@/lib/format";
+
+type StudioLens = "video" | "slides" | "repo";
 
 const MODES: Array<{ id: RetrievalMode; label: string }> = [
   { id: "hybrid_rrf_rerank", label: "Hybrid + rerank" },
@@ -55,8 +60,11 @@ const OPERATING_MODE_LABELS: Record<string, string> = {
 export default function HomePage() {
   const studio = useStudioState();
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const tutorInputRef = useRef<HTMLInputElement>(null);
   const suppressSlashUntilRef = useRef<number>(0);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const promptSeqRef = useRef(0);
+  const lensSeededForSlugRef = useRef<string>("");
 
   const [mode, setMode] = useState<RetrievalMode>("hybrid_rrf_rerank");
   const [scope, setScope] = useState<SearchScope>("all");
@@ -67,13 +75,17 @@ export default function HomePage() {
   const [activeHitId, setActiveHitId] = useState<string | undefined>(undefined);
   const [statusNote, setStatusNote] = useState("");
 
+  const [lens, setLens] = useState<StudioLens>("video");
+  const [dockedTutorOpen, setDockedTutorOpen] = useState(false);
+  const [queuedPrompt, setQueuedPrompt] = useState<TutorQuickPrompt | null>(null);
+
   const [theme, setTheme] = useState<"system" | "light" | "dark">("system");
   const [newWsOpen, setNewWsOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
+  const [attachInitialKind, setAttachInitialKind] = useState<CompanionKind>("pdf");
   const [authOpen, setAuthOpen] = useState(false);
   const [xrayOpen, setXrayOpen] = useState(false);
   const [waterfallOpen, setWaterfallOpen] = useState(false);
-  const [copilotOpen, setCopilotOpen] = useState(false);
 
   // Sync manual theme override onto <html>.
   useEffect(() => {
@@ -85,15 +97,32 @@ export default function HomePage() {
     }
   }, [theme]);
 
-  // Clear search results when switching workspaces.
+  // Clear search results & pick default lens when switching workspaces.
   useEffect(() => {
     setSearchOutcome(null);
     setSearchError(null);
     setActiveHitId(undefined);
     setStatusNote("");
+    setQueuedPrompt(null);
+    lensSeededForSlugRef.current = "";
   }, [studio.selectedSlug]);
 
-  const anyOverlayOpen = newWsOpen || attachOpen || authOpen || xrayOpen || waterfallOpen || copilotOpen;
+  useEffect(() => {
+    if (!studio.timeline || lensSeededForSlugRef.current === studio.timeline.slug) return;
+    lensSeededForSlugRef.current = studio.timeline.slug;
+    if (studio.timeline.operatingMode === "video_pdf") {
+      setLens("slides");
+    } else if (
+      studio.timeline.operatingMode === "video_github" ||
+      studio.timeline.operatingMode === "video_both"
+    ) {
+      setLens("repo");
+    } else {
+      setLens("video");
+    }
+  }, [studio.timeline]);
+
+  const anyOverlayOpen = newWsOpen || attachOpen || authOpen || xrayOpen || waterfallOpen;
 
   // Global keyboard shortcuts: / (focus search without inserting "/"), Cmd/Ctrl+K, Cmd/Ctrl+J.
   useEffect(() => {
@@ -106,7 +135,11 @@ export default function HomePage() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") {
         e.preventDefault();
-        setCopilotOpen((prev) => !prev);
+        if (lens === "video") {
+          tutorInputRef.current?.focus();
+        } else {
+          setDockedTutorOpen((prev) => !prev);
+        }
         return;
       }
       const tag = (document.activeElement?.tagName ?? "").toUpperCase();
@@ -137,7 +170,7 @@ export default function HomePage() {
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
       window.removeEventListener("keyup", handleKeyUp, { capture: true });
     };
-  }, [anyOverlayOpen]);
+  }, [anyOverlayOpen, lens]);
 
   const runSearch = useCallback(
     async (
@@ -198,6 +231,7 @@ export default function HomePage() {
       studio.seekTo(hit.linkedVideoSec);
     }
     if (hit.modality === "github" && hit.sourceId && hit.locator) {
+      setLens("repo");
       studio.openCompanionTarget({
         sourceId: hit.sourceId,
         locator: hit.locator,
@@ -206,6 +240,7 @@ export default function HomePage() {
         highlightEnd: hit.endPos,
       });
     } else if (hit.modality === "pdf" && hit.sourceId && hit.locator) {
+      setLens("slides");
       studio.openCompanionTarget({
         sourceId: hit.sourceId,
         locator: hit.locator,
@@ -215,6 +250,9 @@ export default function HomePage() {
       });
     } else if (hit.linkedCompanions.length > 0) {
       const first = hit.linkedCompanions[0];
+      if (lens !== "video") {
+        setLens(first.kind === "code" ? "repo" : "slides");
+      }
       studio.openCompanionTarget({
         sourceId: first.sourceId,
         locator: first.locator,
@@ -226,6 +264,7 @@ export default function HomePage() {
   }
 
   function handleJumpToDrift(note: CopilotDriftNote) {
+    setLens("repo");
     studio.seekTo(note.timestampSec);
     const matching = studio.timeline?.driftAlerts.find(
       (d) => d.videoSymbol === note.videoSymbol && Math.abs(d.timestampSec - note.timestampSec) < 1,
@@ -233,7 +272,23 @@ export default function HomePage() {
     if (matching) {
       studio.focusDriftAlert(matching);
     }
-    setCopilotOpen(false);
+  }
+
+  function askTutorPrompt(questionText: string, overrideScope?: SearchScope) {
+    promptSeqRef.current += 1;
+    if (lens !== "video") {
+      setDockedTutorOpen(true);
+    }
+    setQueuedPrompt({
+      id: promptSeqRef.current,
+      question: questionText,
+      scope: overrideScope,
+    });
+  }
+
+  function openAttachFor(kind: CompanionKind) {
+    setAttachInitialKind(kind);
+    setAttachOpen(true);
   }
 
   function handleWorkspaceCreated(workspace: Workspace, jobId: string) {
@@ -268,12 +323,81 @@ export default function HomePage() {
   }, [studio.timeline]);
 
   const knotLabel = useMemo(() => {
-    if (studio.activeCodeCue) return `${Math.round(studio.activeCodeCue.score * 100)}% code`;
-    if (studio.activePdfCue) return `${Math.round(studio.activePdfCue.score * 100)}% slide`;
+    if (lens === "video") return "AI Tutor";
+    if (lens === "repo" && studio.activeCodeCue) {
+      return `${Math.round(studio.activeCodeCue.score * 100)}% code`;
+    }
+    if (lens === "slides" && studio.activePdfCue) {
+      return `${Math.round(studio.activePdfCue.score * 100)}% slide`;
+    }
     if (studio.timeline?.phase === "ready") return "Synced";
     if (studio.activeWorkspace?.phase === "indexing") return "Indexing";
     return "Idle";
-  }, [studio.activeCodeCue, studio.activePdfCue, studio.timeline, studio.activeWorkspace]);
+  }, [lens, studio.activeCodeCue, studio.activePdfCue, studio.timeline, studio.activeWorkspace]);
+
+  const hasPdfCompanion = Boolean(studio.timeline?.companions.some((c) => c.kind === "pdf"));
+  const hasCodeCompanion = Boolean(studio.timeline?.companions.some((c) => c.kind === "code"));
+
+  const slidesShowcase = useMemo(() => {
+    const found = studio.workspaces.find(
+      (w) => w.slug !== studio.selectedSlug && w.companions.includes("pdf"),
+    );
+    return found ? { slug: found.slug, title: found.title } : null;
+  }, [studio.workspaces, studio.selectedSlug]);
+
+  const repoShowcase = useMemo(() => {
+    const found = studio.workspaces.find(
+      (w) => w.slug !== studio.selectedSlug && w.companions.includes("code"),
+    );
+    return found ? { slug: found.slug, title: found.title } : null;
+  }, [studio.workspaces, studio.selectedSlug]);
+
+  const tutorStarterPrompts = useMemo(() => {
+    const prompts: string[] = [];
+    if (studio.activeChapter) {
+      prompts.push(`Summarize "${studio.activeChapter.title}" clearly.`);
+    }
+    if (studio.timeline?.driftAlerts.some((d) => d.status !== "EXACT_MATCH")) {
+      const d = studio.timeline.driftAlerts.find((ev) => ev.status !== "EXACT_MATCH");
+      if (d) prompts.push(`Did ${d.videoSymbol} change or get renamed in the repo?`);
+    }
+    if (suggestionChips.length > 0) {
+      prompts.push(`Explain how ${suggestionChips[0]} works here.`);
+    }
+    if (prompts.length < 3) {
+      prompts.push("What are the key takeaways from this talk?");
+    }
+    return prompts.slice(0, 3);
+  }, [studio.activeChapter, studio.timeline, suggestionChips]);
+
+  const tutorContextChip = useMemo(() => {
+    if (!studio.timeline || studio.timeline.phase !== "ready") return null;
+    if (lens === "slides" && studio.activePdfCue) {
+      const num = studio.activePdfCue.locator.replace(/^page:/i, "");
+      return {
+        label: `Explain Slide ${num}`,
+        prompt: `Explain Slide ${num} clearly in plain language.`,
+        scope: "pdf" as SearchScope,
+      };
+    }
+    if (lens === "repo" && studio.activeCodeCue) {
+      return {
+        label: `Explain ${studio.activeCodeCue.locator}`,
+        prompt: `Explain what ${studio.activeCodeCue.locator} lines ${studio.activeCodeCue.startPos}-${studio.activeCodeCue.endPos} does in simple terms.`,
+        scope: "github" as SearchScope,
+      };
+    }
+    if (studio.activeChapter) {
+      return {
+        label: `Explain @ ${formatClock(studio.currentTimeSec)}`,
+        prompt: `Explain what is being discussed around ${formatClock(studio.currentTimeSec)} (${studio.activeChapter.title}).`,
+        scope: "video" as SearchScope,
+      };
+    }
+    return null;
+  }, [lens, studio.timeline, studio.activePdfCue, studio.activeCodeCue, studio.activeChapter, studio.currentTimeSec]);
+
+  const isWideStage = lens !== "video" && dockedTutorOpen;
 
   const opModeBadge = studio.timeline
     ? OPERATING_MODE_LABELS[studio.timeline.operatingMode] ?? "Video Only"
@@ -312,7 +436,7 @@ export default function HomePage() {
   }
 
   return (
-    <main className="cr-shell">
+    <main className="cr-shell" data-wide={isWideStage ? "true" : "false"}>
       {/* Studio Top Bar */}
       <header className="flex flex-wrap items-center gap-2">
         <div className="mr-auto flex items-center gap-2.5">
@@ -393,27 +517,15 @@ export default function HomePage() {
         )}
 
         {studio.activeWorkspace && (
-          <>
-            <button
-              type="button"
-              onClick={() => setCopilotOpen(true)}
-              className="cr-accent-btn inline-flex items-center gap-1.5"
-              title="Open Two-Part AI Tutor (Ctrl/Cmd + J)"
-            >
-              <SparklesIcon width={14} height={14} />
-              <span>AI Tutor</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setWaterfallOpen(true)}
-              className="cr-control inline-flex items-center gap-1.5"
-              title="Inspect GPU Fan-Out Waterfall trace"
-            >
-              <ActivityIcon width={14} height={14} />
-              <span className="hidden sm:inline">Waterfall</span>
-            </button>
-          </>
+          <button
+            type="button"
+            onClick={() => setWaterfallOpen(true)}
+            className="cr-control inline-flex items-center gap-1.5"
+            title="Inspect GPU Fan-Out Waterfall trace"
+          >
+            <ActivityIcon width={14} height={14} />
+            <span className="hidden sm:inline">Waterfall</span>
+          </button>
         )}
 
         <EngineHealthPill
@@ -570,8 +682,58 @@ export default function HomePage() {
         </div>
       </div>
 
-      {/* Synced Two-Pane Stage */}
-      <section className="cr-stage">
+      {/* 3-Mode Studio Switcher */}
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="cr-mode-bar" role="tablist" aria-label="Studio mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={lens === "video"}
+            onClick={() => setLens("video")}
+            className="cr-mode-tab"
+          >
+            <VideoIcon width={14} height={14} style={lens === "video" ? { color: "var(--vid)" } : undefined} />
+            <span>Video</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={lens === "slides"}
+            onClick={() => setLens("slides")}
+            className="cr-mode-tab"
+          >
+            <FileTextIcon width={14} height={14} style={lens === "slides" ? { color: "var(--pdf)" } : undefined} />
+            <span>Video + Slides</span>
+            {hasPdfCompanion && (
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--pdf)]" aria-hidden="true" />
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={lens === "repo"}
+            onClick={() => setLens("repo")}
+            className="cr-mode-tab"
+          >
+            <CodeIcon width={14} height={14} style={lens === "repo" ? { color: "var(--code)" } : undefined} />
+            <span>Video + Repo</span>
+            {hasCodeCompanion && (
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--code)]" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+
+        <span className="hidden text-[12px] text-[var(--mute)] md:inline">
+          {lens === "video"
+            ? "Search any moment · AI Tutor synced beside the player"
+            : lens === "slides"
+              ? "Auto-synced PDF slides · non-blocking docked Tutor"
+              : "Live AST code follow-along & drift alerts · non-blocking docked Tutor"}
+        </span>
+      </div>
+
+      {/* Synced Studio Stage */}
+      <section className={isWideStage ? "cr-stage-with-tutor" : "cr-stage"}>
         <VideoStagePane
           workspace={studio.activeWorkspace}
           timeline={studio.timeline}
@@ -583,7 +745,10 @@ export default function HomePage() {
           seekTo={studio.seekTo}
           activeChapter={studio.activeChapter}
           activeKeyframe={studio.activeKeyframe}
-          onDriftClick={studio.focusDriftAlert}
+          onDriftClick={(alert) => {
+            setLens("repo");
+            studio.focusDriftAlert(alert);
+          }}
           onOpenWaterfall={() => setWaterfallOpen(true)}
         />
 
@@ -591,26 +756,60 @@ export default function HomePage() {
           <div>{knotLabel}</div>
         </div>
 
-        <FollowAlongPane
-          timeline={studio.timeline}
-          activeChapter={studio.activeChapter}
-          activePdfCue={studio.activePdfCue}
-          activeCodeCue={studio.activeCodeCue}
-          manualTarget={studio.manualTarget}
-          onSelectTarget={studio.openCompanionTarget}
-          followAlongPaused={studio.followAlongPaused}
-          onManualScroll={() => studio.setFollowAlongPaused(true)}
-          onResumeSync={studio.resumeSync}
-          activeDriftFocus={studio.activeDriftFocus}
-          docCache={studio.docCache}
-          loadingDocKey={studio.loadingDocKey}
-          onSeekTo={studio.seekTo}
-          onQuickSearch={(term) => {
-            setQuery(term);
-            void runSearch(term, mode, scope);
-          }}
-          onOpenAttach={() => setAttachOpen(true)}
-        />
+        {lens === "video" ? (
+          <TutorPanel
+            variant="inline"
+            workspaceSlug={studio.selectedSlug}
+            workspaceReady={studio.activeWorkspace?.phase === "ready"}
+            currentVideoSec={studio.currentTimeSec}
+            activeContextChip={tutorContextChip}
+            starterPrompts={tutorStarterPrompts}
+            queuedPrompt={queuedPrompt}
+            inputRef={tutorInputRef}
+            onJumpToHit={handleJumpToHit}
+            onJumpToDrift={handleJumpToDrift}
+          />
+        ) : (
+          <>
+            <FollowAlongPane
+              mode={lens}
+              timeline={studio.timeline}
+              activePdfCue={studio.activePdfCue}
+              activeCodeCue={studio.activeCodeCue}
+              manualTarget={studio.manualTarget}
+              onSelectTarget={studio.openCompanionTarget}
+              followAlongPaused={studio.followAlongPaused}
+              onManualScroll={() => studio.setFollowAlongPaused(true)}
+              onResumeSync={studio.resumeSync}
+              activeDriftFocus={studio.activeDriftFocus}
+              docCache={studio.docCache}
+              loadingDocKey={studio.loadingDocKey}
+              onSeekTo={studio.seekTo}
+              onOpenAttachKind={openAttachFor}
+              tutorOpen={dockedTutorOpen}
+              onToggleTutor={() => setDockedTutorOpen((prev) => !prev)}
+              onAskTutorAboutCurrent={askTutorPrompt}
+              showcaseSuggestion={lens === "slides" ? slidesShowcase : repoShowcase}
+              onSelectShowcaseSlug={(slug) => studio.setSelectedSlug(slug)}
+            />
+
+            {dockedTutorOpen && (
+              <TutorPanel
+                variant="docked"
+                onClose={() => setDockedTutorOpen(false)}
+                workspaceSlug={studio.selectedSlug}
+                workspaceReady={studio.activeWorkspace?.phase === "ready"}
+                currentVideoSec={studio.currentTimeSec}
+                activeContextChip={tutorContextChip}
+                starterPrompts={tutorStarterPrompts}
+                queuedPrompt={queuedPrompt}
+                inputRef={tutorInputRef}
+                onJumpToHit={handleJumpToHit}
+                onJumpToDrift={handleJumpToDrift}
+              />
+            )}
+          </>
+        )}
       </section>
 
       {/* Empty State Onboarding CTA */}
@@ -681,18 +880,6 @@ export default function HomePage() {
         onJumpToHit={handleJumpToHit}
       />
 
-      <CopilotDrawer
-        open={copilotOpen}
-        onClose={() => setCopilotOpen(false)}
-        workspaceSlug={studio.selectedSlug}
-        currentVideoSec={studio.currentTimeSec}
-        onJumpToHit={(hit) => {
-          handleJumpToHit(hit);
-          setCopilotOpen(false);
-        }}
-        onJumpToDrift={handleJumpToDrift}
-      />
-
       {waterfallOpen && (
         <WaterfallModal
           open={waterfallOpen}
@@ -726,6 +913,7 @@ export default function HomePage() {
         <AttachCompanionModal
           open={attachOpen}
           workspaceSlug={studio.activeWorkspace.slug}
+          initialKind={attachInitialKind}
           onClose={() => setAttachOpen(false)}
           onAttached={handleCompanionAttached}
         />

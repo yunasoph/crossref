@@ -137,6 +137,50 @@
   max-width: 1360px;
   margin: 0 auto;
   padding: 18px 22px 48px;
+  transition: max-width 180ms ease;
+}
+
+.cr-shell[data-wide="true"] {
+  max-width: 1480px;
+}
+
+.cr-mode-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: var(--elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.cr-mode-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--mute);
+  border-radius: 9px;
+  padding: 6px 13px;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.cr-mode-tab:hover:not([aria-selected="true"]) {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--panel) 60%, transparent);
+}
+
+.cr-mode-tab[aria-selected="true"] {
+  background: var(--panel);
+  color: var(--ink);
+  border-color: var(--line);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
 }
 
 .cr-control {
@@ -274,6 +318,43 @@
   position: relative;
   margin-top: 16px;
   align-items: start;
+}
+
+.cr-stage-with-tutor {
+  display: grid;
+  grid-template-columns: minmax(0, 0.96fr) 72px minmax(0, 1.04fr) 360px;
+  gap: 0;
+  position: relative;
+  margin-top: 16px;
+  align-items: start;
+}
+
+.cr-stage-with-tutor .cr-knot {
+  width: 72px;
+}
+
+.cr-tutor-docked {
+  margin-left: 14px;
+}
+
+.cr-pane-tutor {
+  border-top: 3px solid var(--code);
+}
+
+@media (max-width: 1339px) {
+  .cr-stage-with-tutor {
+    grid-template-columns: minmax(0, 1fr) 80px minmax(0, 1.06fr);
+  }
+
+  .cr-stage-with-tutor .cr-knot {
+    width: 80px;
+  }
+
+  .cr-stage-with-tutor .cr-tutor-docked {
+    grid-column: 1 / -1;
+    margin-left: 0;
+    margin-top: 14px;
+  }
 }
 
 .cr-pane {
@@ -541,12 +622,19 @@
 }
 
 @media (max-width: 960px) {
-  .cr-stage {
+  .cr-stage,
+  .cr-stage-with-tutor {
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
   }
 
-  .cr-knot {
+  .cr-tutor-docked {
+    margin-left: 0;
+    margin-top: 0;
+  }
+
+  .cr-knot,
+  .cr-stage-with-tutor .cr-knot {
     width: 100%;
     margin: -4px 0;
   }

@@ -424,6 +424,37 @@ export function VideoStagePane({
             Spoken moments, visual frames, and companion references synchronize here during playback.
           </p>
         )}
+
+        {timeline && timeline.chapters.length > 0 && (
+          <div
+            className="mt-3 flex gap-1.5 overflow-x-auto pb-0.5"
+            role="list"
+            aria-label="Chapters"
+          >
+            {timeline.chapters.map((ch) => {
+              const isActive = activeChapter?.id === ch.id;
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => seekTo(ch.startSec)}
+                  className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors ${
+                    isActive
+                      ? "border-[var(--vid)] bg-[color-mix(in_srgb,var(--vid)_10%,var(--panel))] font-semibold text-[var(--ink)]"
+                      : "border-[var(--line)] bg-[var(--sunk)] text-[var(--mute)] hover:border-[color-mix(in_srgb,var(--vid)_40%,var(--line))] hover:text-[var(--ink)]"
+                  }`}
+                >
+                  <span className="max-w-[165px] truncate">
+                    {ch.index + 1}. {ch.title}
+                  </span>
+                  <span className="tabular-nums font-mono text-[10.5px] text-[var(--vid)]">
+                    {formatClock(ch.startSec)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </article>
   );

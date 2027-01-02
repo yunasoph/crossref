@@ -7,6 +7,7 @@ import { CloseIcon } from "./icons";
 interface AttachCompanionModalProps {
   open: boolean;
   workspaceSlug: string;
+  initialKind?: CompanionKind;
   onClose: () => void;
   onAttached: (companion: CompanionSource, jobId: string) => void;
 }
@@ -14,11 +15,12 @@ interface AttachCompanionModalProps {
 export function AttachCompanionModal({
   open,
   workspaceSlug,
+  initialKind = "pdf",
   onClose,
   onAttached,
 }: AttachCompanionModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [kind, setKind] = useState<CompanionKind>("pdf");
+  const [kind, setKind] = useState<CompanionKind>(initialKind);
   const [title, setTitle] = useState("");
   const [url, setUrl] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -30,12 +32,15 @@ export function AttachCompanionModal({
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
+    if (open) {
+      setKind(initialKind);
+    }
     if (open && !dialog.open) {
       dialog.showModal();
     } else if (!open && dialog.open) {
       dialog.close();
     }
-  }, [open]);
+  }, [open, initialKind]);
 
   function resetForm() {
     setTitle("");
